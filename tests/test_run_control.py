@@ -64,6 +64,8 @@ def db(tmp_path, monkeypatch):
     monkeypatch.setattr(integrator, "WORKSPACE_ROOT", tmp_path / "workspace")
     monkeypatch.setattr(integrator, "TEMPLATE_DIR", tmp_path / "no-template")
     monkeypatch.setattr(acceptance, "check", lambda pid, records=(): dict(STARTED))
+    monkeypatch.setattr(orchestrator.gate, "check",
+                        lambda pid, files: {"ok": True, "checks": [], "tests": None})
     monkeypatch.setenv("AGENT_TOKEN", "t")
     monkeypatch.setenv("LLM_MOCK", "0")  # no .env of the machine (a real .env sets LLM_MOCK=1)
     yield

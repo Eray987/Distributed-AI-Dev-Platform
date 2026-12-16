@@ -27,12 +27,20 @@ def _assert_valid(tasks: list[TaskCreate]) -> None:
         assert t.id not in t.depends_on
 
 
-def test_mock_answer_becomes_four_tasks_with_uuid_dependencies():
+def test_mock_answer_becomes_cards_with_uuid_dependencies():
     tasks = decomposer.decompose(REQUIREMENT)
     _assert_valid(tasks)
-    assert len(tasks) == 4
+    assert len(tasks) == 7
     by_title = {t.title: t for t in tasks}
-    assert by_title["Build REST API"].depends_on == [by_title["Design database schema"].id]
+    assert by_title["Database: CRUD and business-rule functions"].depends_on == [
+        by_title["Database: schema, tables and sample data"].id]
+    assert by_title["Backend: CRUD routes for every record"].depends_on == [
+        by_title["Database: CRUD and business-rule functions"].id]
+    assert by_title["Frontend: layout, dashboard and record sections"].depends_on == [
+        by_title["Backend: CRUD routes for every record"].id]
+    assert sorted(by_title["Write tests"].depends_on) == sorted([
+        by_title["Backend: action routes, validation and stats"].id])
+    assert all(t.target_files for t in tasks)
 
 
 def test_code_fences_around_json_are_accepted(monkeypatch):
@@ -65,7 +73,8 @@ def test_unusable_answers_fall_back_to_template(monkeypatch, bad):
     monkeypatch.setattr(decomposer, "chat", lambda *a, **k: _answer(bad))
     tasks = decomposer.decompose(REQUIREMENT)
     _assert_valid(tasks)
-    assert [t.title for t in tasks] == [t["title"] for t in decomposer.FALLBACK_TASKS]
+    text = " ".join(t.title + " " + t.description for t in tasks)
+    assert all(t["title"] in text for t in decomposer.FALLBACK_TASKS)
 
 
 def test_unknown_dependency_keys_are_dropped(monkeypatch):
@@ -96,22 +105,34 @@ def test_two_tasks_of_one_type_are_refused(monkeypatch):
     tasks = decomposer.decompose(REQUIREMENT)
     assert len(calls) == 2  # retried once, then the fixed template
     assert "more than one task of type backend" in calls[1][-1]["content"]
-    assert [t.title for t in tasks] == [t["title"] for t in decomposer.FALLBACK_TASKS]
+    text = " ".join(t.title + " " + t.description for t in tasks)
+    assert all(t["title"] in text for t in decomposer.FALLBACK_TASKS)
 
 
-def test_order_and_dependencies_are_fixed_whatever_the_model_answers(monkeypatch):
+def test_cards_form_a_file_scoped_dag(monkeypatch):
     reversed_tasks = [dict(t, depends_on=[]) for t in reversed(decomposer.FALLBACK_TASKS)]
-    reversed_tasks[0]["title"] = "Library tests"  # the testing task, written first
+    reversed_tasks[0]["title"] = "Library tests"  # the testing area, written first
     monkeypatch.setattr(decomposer, "chat",
                         lambda *a, **k: _answer(json.dumps({"tasks": reversed_tasks})))
     tasks = decomposer.decompose(REQUIREMENT)
-    assert [t.type.value for t in tasks] == ["database", "backend", "frontend", "testing"]
-    ids = {t.type.value: t.id for t in tasks}
-    assert tasks[0].depends_on == []
-    assert tasks[1].depends_on == [ids["database"]]
-    assert tasks[2].depends_on == [ids["backend"]]
-    assert tasks[3].depends_on == [ids["backend"], ids["frontend"]]
-    assert tasks[3].title == "Library tests"
+    assert [t.type.value for t in tasks] == [
+        "database", "database", "backend", "backend", "frontend", "frontend", "testing"]
+    by_title = {t.title: t for t in tasks}
+    one = lambda title: by_title[title].id
+    assert by_title["Database: schema, tables and sample data"].depends_on == []
+    assert by_title["Database: CRUD and business-rule functions"].depends_on == [
+        one("Database: schema, tables and sample data")]
+    assert by_title["Backend: CRUD routes for every record"].depends_on == [
+        one("Database: CRUD and business-rule functions")]
+    assert by_title["Backend: action routes, validation and stats"].depends_on == [
+        one("Backend: CRUD routes for every record")]
+    assert by_title["Frontend: layout, dashboard and record sections"].depends_on == [
+        one("Backend: CRUD routes for every record")]
+    assert sorted(by_title["Frontend: forms, actions and error handling"].depends_on) == sorted([
+        one("Frontend: layout, dashboard and record sections"),
+        one("Backend: action routes, validation and stats")])
+    assert by_title["Library tests"].depends_on == [
+        one("Backend: action routes, validation and stats")]
 
 
 def test_every_description_names_all_records(monkeypatch):
@@ -121,23 +142,39 @@ def test_every_description_names_all_records(monkeypatch):
     monkeypatch.setattr(decomposer, "chat", lambda *a, **k: _answer(text))
     tasks = decomposer.decompose(REQUIREMENT)
     for task in tasks:
-        assert task.description.endswith(
-            "\nRecords: team_members, projects, tasks. This task covers all of them.")
+        assert "\nRecords: team_members, projects, tasks. This task covers all of them." \
+            in task.description
 
 
 def test_descriptions_stay_as_they_are_without_records(monkeypatch):
     text = json.dumps({"tasks": decomposer.FALLBACK_TASKS})
     monkeypatch.setattr(decomposer, "chat", lambda *a, **k: _answer(text))
+    # The reflection brief is mocked too: the LLM mock carries "records" on purpose
+    # (contract section 8, the mock flow exercises the Records line), so the
+    # fallback descriptions stay free of it only when the brief has none.
+    monkeypatch.setattr("dap.master.core.plan.reflect",
+                        lambda text: {"goal": text.strip(), "records": [], "rules": []})
     tasks = decomposer.decompose(REQUIREMENT)
     assert "Records:" not in " ".join(t.description for t in tasks)
 
 
-def test_the_visual_style_rides_on_the_frontend_task(monkeypatch):
+def test_the_visual_style_rides_on_the_frontend_tasks(monkeypatch):
     monkeypatch.setattr(decomposer, "chat", lambda *a, **k: _answer(
         json.dumps({"tasks": decomposer.FALLBACK_TASKS})))
-    (frontend,) = [t for t in decomposer.decompose(REQUIREMENT, "midnight")
-                   if t.type == TaskType.FRONTEND]
-    assert 'data-theme="midnight"' in frontend.description
-    (frontend_default,) = [t for t in decomposer.decompose(REQUIREMENT)
-                           if t.type == TaskType.FRONTEND]
-    assert "data-theme" not in frontend_default.description
+    frontends = [t for t in decomposer.decompose(REQUIREMENT, "midnight")
+                 if t.type == TaskType.FRONTEND]
+    assert frontends and all('data-theme="midnight"' in t.description for t in frontends)
+    default = [t for t in decomposer.decompose(REQUIREMENT) if t.type == TaskType.FRONTEND]
+    assert all("data-theme" not in t.description for t in default)
+
+
+def test_feature_instructions_land_on_the_last_card_of_each_file(monkeypatch):
+    monkeypatch.setattr(decomposer, "chat", lambda *a, **k: _answer(
+        json.dumps({"tasks": decomposer.FALLBACK_TASKS})))
+    tasks = decomposer.decompose(REQUIREMENT, features=["auth", "csv_export"])
+    backends = [t for t in tasks if t.type == TaskType.BACKEND]
+    assert "include_router(auth.router)" not in backends[0].description
+    assert "include_router(auth.router)" in backends[1].description
+    assert "csv_response" in backends[1].description
+    # The database cards do not import the auth module: it starts in main.py.
+    assert all("init_auth" not in t.description for t in tasks if t.type == TaskType.DATABASE)

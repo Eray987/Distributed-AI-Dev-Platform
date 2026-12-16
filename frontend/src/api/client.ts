@@ -6,9 +6,12 @@ import { ACCEPTANCE_FILE, type AcceptanceReport } from "./acceptance";
 import type {
   Agent,
   AgentCard,
+  FeaturePack,
   HealthResponse,
   Project,
   ProjectCreate,
+  ProjectMetrics,
+  ProjectEvent,
   Task,
   TaskResult,
 } from "./types";
@@ -64,6 +67,11 @@ export function getProjects(): Promise<Project[]> {
   return request<Project[]>("/projects");
 }
 
+// The optional feature packs a project can choose (login, CSV, history, ...).
+export function getFeatures(): Promise<FeaturePack[]> {
+  return request<FeaturePack[]>("/projects/features");
+}
+
 export function createProject(data: ProjectCreate): Promise<Project> {
   return request<Project>("/projects", { method: "POST", body: JSON.stringify(data) });
 }
@@ -93,6 +101,10 @@ export function getResults(id: string): Promise<TaskResult[]> {
   return request<TaskResult[]>(`/projects/${id}/results`);
 }
 
+export function getEvents(id: string): Promise<ProjectEvent[]> {
+  return request<ProjectEvent[]>(`/projects/${id}/events`);
+}
+
 export function getFiles(id: string): Promise<string[]> {
   return request<string[]>(`/projects/${id}/files`);
 }
@@ -101,6 +113,11 @@ export function getFiles(id: string): Promise<string[]> {
 export async function getFile(id: string, path: string): Promise<string> {
   const encoded = path.split("/").map(encodeURIComponent).join("/");
   return (await send(`/projects/${id}/files/${encoded}`)).text();
+}
+
+// Runs one finished task again: the master sends only it, with the files it depends on.
+export function rerunTask(id: string, taskId: string): Promise<Project> {
+  return request<Project>(`/projects/${id}/tasks/${taskId}/rerun`, { method: "POST" });
 }
 
 // Stops the project's run: the unfinished tasks and the project become failed.
@@ -120,6 +137,21 @@ export function requestFollowup(id: string, instruction: string): Promise<Projec
 // The project's place in the run queue (Sprint 4); polled for the queued banner.
 export function getQueue(id: string): Promise<{ queued: boolean; position: number | null }> {
   return request(`/projects/${id}/queue`);
+}
+
+// Per-task instrumentation: attempts, tokens, time, failure kind, gate and tests.
+export function getMetrics(id: string): Promise<ProjectMetrics> {
+  return request<ProjectMetrics>(`/projects/${id}/metrics`);
+}
+
+// The compact map of the project's code (symbols and routes).
+export function getMap(id: string): Promise<{ map: string }> {
+  return request(`/projects/${id}/map`);
+}
+
+// The ladder after a failed run: one revision task with the errors, then a run.
+export function escalateProject(id: string): Promise<Project> {
+  return request<Project>(`/projects/${id}/escalate`, { method: "POST" });
 }
 
 // The model's writing progress of the running tasks (Sprint 4): the live view.

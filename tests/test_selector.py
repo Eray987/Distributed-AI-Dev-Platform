@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from dap.master.core.selector import select_agent
+from dap.master.core.selector import select_agent, strongest_other
 from dap.master.db import repositories
 from dap.shared.enums import AgentStatus, TaskStatus, TaskType
 from dap.shared.schemas import Agent, AgentRegister, Capabilities, ProjectCreate, Task, TaskCreate
@@ -79,10 +79,10 @@ def _agent(agent_id, coding, reasoning, context, role=None, status=AgentStatus.I
     )
 
 
-def _task(task_type=TaskType.BACKEND) -> Task:
+def _task(task_type=TaskType.BACKEND, stage=None) -> Task:
     return Task(
         id="t1", project_id="p1", title="t", description="d", type=task_type,
-        status=TaskStatus.PENDING, created_at=NOW, updated_at=NOW,
+        status=TaskStatus.PENDING, created_at=NOW, updated_at=NOW, stage=stage,
     )
 
 
@@ -145,3 +145,36 @@ def test_busy_agents_can_still_be_chosen():
 def test_no_candidate_gives_none():
     assert select_agent(_task(), []) is None
     assert select_agent(_task(), [_agent("a", 1, 1, 1, status=AgentStatus.OFFLINE)]) is None
+    assert strongest_other(_task(), []) is None
+
+
+def test_a_key_card_goes_to_the_strongest_model_even_with_a_queue():
+    """The database cards and the page layout: every later card builds on them."""
+    large = _agent("large", 90, 90, 90)
+    small = _agent("small", 60, 60, 60, role=TaskType.DATABASE)
+    _queue_for("large", 3)  # an ordinary card: 90 - 45 < 60 + 10, the small model wins
+    assert select_agent(_task(TaskType.BACKEND), [large, small])[0].agent_id == "small"
+    for task in (_task(TaskType.DATABASE), _task(TaskType.DATABASE, "schema"),
+                 _task(TaskType.FRONTEND, "page")):
+        chosen, reason = select_agent(task, [large, small])
+        assert chosen.agent_id == "large"
+        assert "key card: strongest model" in reason
+
+
+def test_a_key_card_among_equal_models_is_scored_as_before():
+    agents = [_agent("a", 70, 70, 70), _agent("b", 70, 70, 70)]
+    _queue_for("a", 1)
+    chosen, reason = select_agent(_task(TaskType.DATABASE), agents)
+    assert chosen.agent_id == "b"  # the queue still spreads the work
+    assert "key card" not in reason
+
+
+def test_a_retry_goes_to_the_strongest_model_left():
+    large = _agent("large", 90, 90, 90)
+    small = _agent("small", 60, 60, 60, role=TaskType.TESTING)
+    _queue_for("large", 4)
+    chosen, reason = strongest_other(_task(TaskType.TESTING), [small, large])
+    assert chosen.agent_id == "large"
+    assert "retry: strongest model left" in reason
+    gone = _agent("large", 90, 90, 90, status=AgentStatus.OFFLINE)
+    assert strongest_other(_task(TaskType.TESTING), [small, gone])[0].agent_id == "small"

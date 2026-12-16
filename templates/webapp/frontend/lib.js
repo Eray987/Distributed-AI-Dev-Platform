@@ -1,8 +1,12 @@
 // Ready helpers of the page, loaded before the page's own script. Not written by the agents.
 //   api(path, {method, body})   fetch JSON; shows the error in #message and throws
+//   apiList(data)             the rows of a list answer, bare list or envelope
+//                               ({"count": .., "things": [..]}); use for every list
 //   showMessage(text, kind)     "ok" or "error" in the #message toast
 //   renderTable(id, rows, columns, actions)   a table with row buttons; status badges
-//                               are colored by their text, number cells align right
+//                               are colored by their text, number cells align right;
+//                               the first argument is the div id (its element works too)
+//                               and rows may be a bare list or an envelope
 //   showSkeleton(id)            a shimmer in a list div while its first load runs
 //   formData(form) / fillForm(form, record)   read and fill a form
 //   escapeHtml(value), debounce(run, ms)
@@ -19,11 +23,29 @@ async function api(path, options = {}) {
   if (!response.ok) {
     const detail = Array.isArray(body?.detail)
       ? body.detail.map((d) => `${d.loc?.at(-1)}: ${d.msg}`).join("; ")
-      : body?.detail;
+      : (body?.detail ?? body?.error);
     showMessage(detail ?? `Error ${response.status}`, "error");
     throw new Error(`${path}: ${response.status}`);
   }
   return body;
+}
+
+// The rows of a list answer, whatever shape the route chose: a bare list, or an
+// envelope object holding the list ({"count": 3, "books": [...]}, {"items": [...]}).
+// Anything else answers an empty list instead of throwing in the page.
+function apiList(data) {
+  if (Array.isArray(data)) return data;
+  if (data && typeof data === "object") {
+    for (const value of Object.values(data)) {
+      if (Array.isArray(value)) return value;
+    }
+  }
+  return [];
+}
+
+// renderTable and showSkeleton take the id of their div; the div itself works too.
+function _targetOf(idOrElement) {
+  return typeof idOrElement === "string" ? document.getElementById(idOrElement) : idOrElement;
 }
 
 function showMessage(text, kind = "ok") {
@@ -42,14 +64,16 @@ function escapeHtml(value) {
 // A shimmer placeholder: put it on a list div before its first load; the table render
 // replaces it.
 function showSkeleton(elementId) {
-  const target = document.getElementById(elementId);
+  const target = _targetOf(elementId);
   if (target) target.classList.add("skeleton");
 }
 
 // Columns: [{ key: "title", label: "Title", format: (value, row) => "html" }]
 // Actions: [{ label: "Edit", kind: "secondary", run: (row) => ... }]
 function renderTable(elementId, rows, columns, actions = []) {
-  const target = document.getElementById(elementId);
+  const target = _targetOf(elementId);
+  if (!target) return;
+  rows = apiList(rows);
   target.classList.remove("skeleton");
   if (!rows.length) {
     target.innerHTML = '<p class="empty">Nothing here yet.</p>';
@@ -83,7 +107,7 @@ const BADGE_WORDS = {
 };
 
 function colorBadge(html) {
-  if (!html.includes('class="badge"')) return html;
+  if (typeof html !== "string" || !html.includes('class="badge"')) return html;
   return html.replace(/<span class="badge">([^<]+)<\/span>/g, (match, text) => {
     const word = text.trim().toLowerCase();
     const kind = Object.keys(BADGE_WORDS).find((k) =>
@@ -92,11 +116,13 @@ function colorBadge(html) {
   });
 }
 
-// The form's fields as an object: numbers as numbers, empty fields left out, no "id".
+// The form's fields as an object: numbers as numbers, empty fields left out.
+// "id" is kept on purpose: the page reads it to choose POST (new) or PUT (edit),
+// then deletes it before sending the body.
 function formData(form) {
   const data = {};
   for (const element of form.elements) {
-    if (!element.name || element.name === "id" || element.value === "") continue;
+    if (!element.name || element.value === "") continue;
     data[element.name] = element.type === "number" ? Number(element.value)
       : element.type === "checkbox" ? element.checked : element.value;
   }
@@ -123,7 +149,8 @@ function debounce(run, ms = 300) {
 function wireSearch(inputId, route, apply) {
   const box = document.getElementById(inputId);
   if (!box) return;
-  const run = () => api(`${route}?search=${encodeURIComponent(box.value.trim())}`).then(apply);
+  const run = () => api(`${route}?search=${encodeURIComponent(box.value.trim())}`)
+    .then((r) => apply(apiList(r)));
   box.addEventListener("input", debounce(run));
   box.addEventListener("keydown", (event) => { if (event.key === "Enter") { event.preventDefault(); run(); } });
 }
@@ -162,7 +189,8 @@ function setupSectionNav() {
   });
   document.querySelectorAll(".content section[id]").forEach((section) => scrollspy.observe(section));
   const initial = location.hash.slice(1);
-  show(initial || "dashboard");
+  const known = new Set(["dashboard", ...sections.map((section) => section.id)]);
+  show(known.has(initial) ? initial : "dashboard");  // an unknown hash shows the dashboard
 }
 // lib.js is loaded after the shell markup, so the sections exist: initialize at once,
 // and again on DOMContentLoaded for pages that load it earlier.

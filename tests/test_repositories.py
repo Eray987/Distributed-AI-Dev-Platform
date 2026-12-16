@@ -470,3 +470,39 @@ def test_init_db_adds_new_columns_to_an_older_database(tmp_path, monkeypatch):
         assert connection.scalar(text("SELECT name FROM agents")) == "Old-PC"
     database.init_db()  # running it again changes nothing
     old.dispose()
+
+
+def test_an_old_database_is_migrated_style_column_added(monkeypatch, tmp_path):
+    """A data/dap.db from an older sprint lacks `style` (Sprint 4) and
+    `issued_token` (Sprint 5); start-up must add them instead of failing with
+    "no such column" (SQLite create_all does not alter existing tables)."""
+    import sqlite3
+
+    import sqlalchemy
+
+    from dap.master.db import database
+
+    old = tmp_path / "old.db"
+    with sqlite3.connect(old) as connection:
+        connection.execute(
+            "CREATE TABLE projects (id VARCHAR NOT NULL PRIMARY KEY, name VARCHAR NOT NULL,"
+            " requirement_text TEXT NOT NULL, status VARCHAR(11) NOT NULL,"
+            " created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL)")
+        connection.execute(
+            "CREATE TABLE agents (agent_id VARCHAR NOT NULL PRIMARY KEY,"
+            " name VARCHAR NOT NULL, owner VARCHAR NOT NULL)")
+        connection.execute("INSERT INTO projects VALUES ('p1', 'Old', 'text', 'completed', 0, 0)")
+
+    engine = database.create_engine(f"sqlite:///{old}")
+    monkeypatch.setattr(database, "engine", engine)
+    database._add_missing_columns()
+    import sqlalchemy
+
+    projects = {c["name"] for c in sqlalchemy.inspect(engine).get_columns("projects")}
+    agents = {c["name"] for c in sqlalchemy.inspect(engine).get_columns("agents")}
+    assert "style" in projects
+    assert "issued_token" in agents
+    # the old row keeps its data and gains the default style
+    with sqlite3.connect(old) as connection:
+        row = connection.execute("SELECT name, style FROM projects WHERE id='p1'").fetchone()
+    assert row == ("Old", "modern")

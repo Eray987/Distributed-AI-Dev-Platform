@@ -25,11 +25,22 @@ Owner: Baran. Settings come from `.env` through `config.py`.
   tries its routes (list, create, get, update, delete per record); the result is
   `workspace/<project_id>/acceptance.json` (read it with `GET /files/acceptance.json`).
   An application that does not start fails the project.
+- After each completed task `core/taskcheck.py` checks that task's files against the
+  sketch (target file present, valid Python, the database functions and tables, the
+  backend routes, the frontend element ids, the tests call every route). If there are
+  problems and the task has attempts left, the task goes back to the same worker with
+  the problems added to its description; the worker's fixed answer is checked again.
+  On the last attempt the answer is committed anyway and the remaining problems are
+  stored as a `task_check` event. A check that crashes is logged and skipped; it never
+  fails a task.
 - "Open the app": `POST /projects/{id}/preview` runs that project's application on
-  `PREVIEW_PORT` (default 8100) of the master PC (`core/preview.py`, one at a time);
-  the UI opens `http://<master>:8100/` in a new tab.
+  its own port (`PREVIEW_PORT` 8100 upward, skipping taken ports); already-open
+  applications keep running, each project opens its own app. At most five stay
+  alive (LRU): opening a sixth stops the oldest. On startup the master also
+  kills leftover preview processes from an earlier run (they are uvicorn
+  processes whose folder is inside `workspace/`).
 - `cli.py`: `python -m dap.master.cli agents` / `project <file or text>`;
   needs `MASTER_URL` in `.env`.
 - Tests: `tests/test_agents.py`, `test_projects.py`, `test_decomposer.py`,
   `test_selector.py`, `test_cli.py`, `test_frontend.py`, `test_orchestrator.py`,
-  `test_acceptance.py`, `test_preview.py`.
+  `test_acceptance.py`, `test_taskcheck.py`, `test_preview.py`.

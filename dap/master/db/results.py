@@ -30,6 +30,7 @@ def _payload(record: TaskResultModel) -> TaskResult:
         task_id=record.task_id, agent_id=record.agent_id, success=record.success,
         summary=record.summary, files=record.files, error=record.error,
         duration_ms=record.duration_ms, tokens_used=record.tokens_used,
+        failure_kind=record.failure_kind, gate=record.gate,
     )
 
 
@@ -70,6 +71,21 @@ def get_task_result(task_id: str, *, run_id: str) -> TaskResult | None:
         return _payload(record) if record is not None else None
 
 
+def delete_task_result(task_id: str, *, run_id: str) -> bool:
+    """Drop the stored result of this task in this run (True when one existed).
+
+    The master uses it before it sends a task back after a code review: the
+    re-answer is a different, better result for the same task/run, and the
+    store would otherwise reject it ("a different result already exists").
+    """
+    with SessionLocal.begin() as session:
+        record = session.get(TaskResultModel, _result_id(task_id, run_id))
+        if record is None:
+            return False
+        session.delete(record)
+        return True
+
+
 def list_project_results(project_id: str) -> list[TaskResult]:
     """Every stored result of a project's tasks, oldest first."""
     with SessionLocal() as session:
@@ -88,6 +104,23 @@ def list_task_results(task_id: str) -> list[TaskResult]:
             .order_by(TaskResultModel.created_at, TaskResultModel.id)
         )
         return [_payload(record) for record in records]
+
+
+def list_project_events(project_id: str) -> list[dict]:
+    """Every recorded event of a project, oldest first: the project log.
+
+    Intermediate failures live here (one stored result per task/run cannot
+    hold every try), each with the error that ended the attempt.
+    """
+    with SessionLocal() as session:
+        records = session.scalars(
+            select(EventModel).where(EventModel.project_id == project_id)
+            .order_by(EventModel.created_at, EventModel.id)
+        )
+        return [{"id": record.id, "type": record.type, "message": record.message,
+                 "task_id": record.task_id, "agent_id": record.agent_id,
+                 "created_at": record.created_at.isoformat() if record.created_at else None}
+                for record in records]
 
 
 def store_task_result(data: TaskResult, *, run_id: str) -> TaskResult:

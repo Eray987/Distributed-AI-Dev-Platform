@@ -36,10 +36,11 @@ load_dotenv()
 
 DEFAULT_TIMEOUT_SEC = 120
 DEFAULT_MAX_TOKENS = 8192
-# Switches thinking off in llama.cpp's llama-server (Gemma, Qwen3 chat templates).
-# Ollama ignores the field; its models without thinking (qwen2.5, llama3.1) need nothing.
-# For a guarantee start llama-server with --reasoning-budget 0.
-NO_THINKING = {"chat_template_kwargs": {"enable_thinking": False}}
+# Switches thinking off. chat_template_kwargs: llama.cpp's llama-server (Gemma, Qwen3
+# chat templates); for a guarantee start llama-server with --reasoning-budget 0.
+# reasoning_effort "none": Ollama's thinking models (for example bonsai-2:9b), which
+# ignore chat_template_kwargs; models without thinking (qwen2.5, llama3.1) ignore both.
+NO_THINKING = {"chat_template_kwargs": {"enable_thinking": False}, "reasoning_effort": "none"}
 # Qwen3's own switch, written into the conversation, which Ollama passes on: without
 # it qwen3 on Ollama thinks for minutes and runs out of tokens before the code ends
 # (17 November test: database.py with four of its five functions missing).
@@ -61,7 +62,11 @@ ATTEMPTS = 2  # first try + one retry
 MOCK_TEXT = "mock response"
 
 # Same shape the decomposer asks the model for (member guide, agreement 2).
+# Contract section 8: the mock answer carries "records" too. They name the one
+# table of the mock application in dap/worker/executor.py (MOCK_FILES, "items"),
+# so the mock flow exercises the "Records: ..." line and its acceptance checks.
 MOCK_JSON = {
+    "records": ["items"],
     "tasks": [
         {
             "key": "T1",

@@ -24,3 +24,10 @@ uvicorn backend.main:app        # then open http://localhost:8000
 
 Tests: `python -m pytest` (they use a database file of their own). The data is
 stored in `app.db` in this folder, with some sample records; delete it to start again.
+
+## Optional feature packs
+
+A project can also include ready modules from `templates/features/` (chosen on the
+platform when the project is created): login and sessions, admin-only deletes, CSV
+downloads, a history of changes, a light/dark switch and toast messages. Their
+files arrive before the agents start, and the agents only wire them in.

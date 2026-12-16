@@ -6,19 +6,24 @@ import {
   assignProject,
   cancelProject,
   decomposeProject,
+  escalateProject,
   getAcceptance,
   getAgents,
   getFiles,
   getLive,
+  getMap,
+  getMetrics,
   getProject,
   getQueue,
+  getEvents,
   getResults,
   getTasks,
   requestFollowup,
+  rerunTask,
   runProject,
 } from "../api/client";
 import type { LiveProgress } from "../api/client";
-import type { Project, Task, TaskResult } from "../api/types";
+import type { Project, ProjectMetrics, Task, TaskResult } from "../api/types";
 import AcceptanceMatrix from "../components/AcceptanceMatrix";
 import Badge from "../components/Badge";
 import FileExplorer from "../components/FileExplorer";
@@ -58,7 +63,7 @@ function nextStep(project: Project, tasks: Task[], acceptance: AcceptanceReport 
 
   if (project.status === "decomposing") return step("plan", "The master is planning", "It reads the requirement and splits it into tasks. This takes a few seconds.");
   if (tasks.length === 0)
-    return step("info", "Step 1 of 3: plan the work", "The master reads the requirement and splits it into four tasks: database, backend, frontend and testing.", "decompose", "Decompose");
+    return step("info", "Step 1 of 3: plan the work", "The master reads the requirement, writes a short brief of it and splits it into small file-scoped cards.", "decompose", "Decompose");
   if (!tasks.some((t) => t.assigned_agent_id))
     return step("info", "Step 2 of 3: choose the agents", "The master scores every online agent for every task (its skills, its role and how busy it is) and picks the best one.", "assign", "Assign agents");
   if (running) {
@@ -86,6 +91,8 @@ export default function ProjectPage() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [changeText, setChangeText] = useState("");
   const [sendingChange, setSendingChange] = useState(false);
+  const [rerunning, setRerunning] = useState<string | null>(null);
+  const [escalating, setEscalating] = useState(false);
 
   const load = useCallback(async () => {
     const [project, tasks, agents, results, files] = await Promise.all([
@@ -108,7 +115,25 @@ export default function ProjectPage() {
     } catch {
       // an older master without the live endpoint: show nothing
     }
-    return { project, tasks, agents, results, files, acceptance, queued, live };
+    let metrics: ProjectMetrics | null = null;
+    try {
+      metrics = await getMetrics(id);
+    } catch {
+      // an older master without the metrics endpoint: show nothing
+    }
+    let events: Awaited<ReturnType<typeof getEvents>> | null = null;
+    try {
+      events = await getEvents(id);
+    } catch {
+      // an older master without the events endpoint: show the results instead
+    }
+    let map = "";
+    try {
+      map = (await getMap(id)).map;
+    } catch {
+      // an older master without the map endpoint: show nothing
+    }
+    return { project, tasks, agents, results, files, acceptance, queued, live, metrics, map, events };
   }, [id]);
   const { data, error, loading, refresh } = usePolling(load);
 
@@ -163,6 +188,21 @@ export default function ProjectPage() {
     }
   }
 
+  // Run one finished step again: the master sends only it, with the files it needs.
+  async function rerunStep(task: Task) {
+    if (!window.confirm(`Run the ${task.type} step again? The other steps keep their files.`)) return;
+    setRerunning(task.id);
+    setActionError(null);
+    try {
+      await rerunTask(id, task.id);
+      await refresh();
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRerunning(null);
+    }
+  }
+
   async function sendChange() {
     const instruction = changeText.trim();
     if (instruction.length < 10) {
@@ -182,6 +222,21 @@ export default function ProjectPage() {
     }
   }
 
+  // The next step of the ladder: one revision task built from the failed steps.
+  async function escalateRun() {
+    if (!window.confirm("Create one revision task with the errors of the failed steps and run it?")) return;
+    setEscalating(true);
+    setActionError(null);
+    try {
+      await escalateProject(id);
+      await refresh();
+    } catch (e) {
+      setActionError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setEscalating(false);
+    }
+  }
+
   if (loading) return <p className="text-sm text-muted">Loading the project...</p>;
   if (!data) {
     return (
@@ -194,7 +249,13 @@ export default function ProjectPage() {
     );
   }
 
-  const { project, tasks, agents, files, acceptance, queued, live } = data;
+  const { project, tasks, agents, files, acceptance, queued, live, metrics, map, events } = data;
+  const failedTasks = tasks.filter((t) => t.status === "failed");
+  const testsFail = acceptance?.tests
+    ? !acceptance.tests.ok
+    : Boolean(metrics?.tasks.some((row) => row.tests && !row.tests.ok));
+  const acceptanceFails = Boolean(acceptance && acceptance.started && acceptance.failed > 0);
+  const canEscalate = failedTasks.length > 0 || testsFail || acceptanceFails;
   const hasTasks = tasks.length > 0;
   const hasAssignments = tasks.some((t) => t.assigned_agent_id);
   const running = tasks.some((t) => t.status === "in_progress") || ["decomposing", "integrating"].includes(project.status);
@@ -306,6 +367,69 @@ export default function ProjectPage() {
         {error && <p className="w-full text-xs text-warn">Connection problem, retrying: {error}</p>}
       </section>
 
+      {project.reflection && (
+        <Card title="Plan brief" description="What the master understood before it split the work: the records, the rules and the actions.">
+          <div className="space-y-3 text-sm">
+            {project.reflection.goal && <p className="text-ink">{project.reflection.goal}</p>}
+            {project.reflection.records.length > 0 && (
+              <div>
+                <p className="text-xs font-medium text-muted">Records</p>
+                <div className="mt-1 flex flex-wrap gap-1.5">
+                  {project.reflection.records.map((record) => (
+                    <span key={record.name} className="rounded-md border border-line px-2 py-0.5 text-xs text-ink" title={record.fields.join(", ")}>
+                      {record.name}{record.fields.length > 0 ? ` (${record.fields.length} fields)` : ""}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+            {(["rules", "actions", "assumptions"] as const).map((key) =>
+              project.reflection![key].length > 0 ? (
+                <div key={key}>
+                  <p className="text-xs font-medium capitalize text-muted">{key}</p>
+                  <ul className="mt-1 list-disc space-y-0.5 pl-5 text-ink">
+                    {project.reflection![key].map((item) => <li key={item}>{item}</li>)}
+                  </ul>
+                </div>
+              ) : null,
+            )}
+          </div>
+        </Card>
+      )}
+
+      {project.features.length > 0 && (
+        <Card title="Template features" description="Ready packs installed in the generated application.">
+          <div className="flex flex-wrap gap-1.5">
+            {project.features.map((feature) => (
+              <span key={feature} className="rounded-md border border-line px-2 py-0.5 text-xs font-medium text-ink">
+                {feature}
+              </span>
+            ))}
+          </div>
+        </Card>
+      )}
+
+      {canEscalate && !running && (
+        <section className="card flex flex-wrap items-center justify-between gap-4 p-4 sm:p-5" style={{ borderLeft: "4px solid", borderLeftColor: fg("bad") }}>
+          <div className="min-w-0 max-w-3xl">
+            <p className="text-xs font-medium uppercase tracking-wide" style={{ color: fg("bad") }}>
+              Failed steps
+            </p>
+            <p className="mt-0.5 text-lg font-semibold text-ink">
+              {failedTasks.length > 0
+                ? `${failedTasks.length} step${failedTasks.length > 1 ? "s" : ""} failed`
+                : testsFail ? "The generated tests fail" : "The master check found failures"}
+            </p>
+            <p className="mt-1 text-sm text-muted">
+              The ladder's next step: one revision task that gets the errors of every failed step and repairs the application.
+            </p>
+          </div>
+          <button onClick={escalateRun} disabled={escalating} className="btn btn-primary">
+            {escalating ? "Working..." : "Escalate to a revision"}
+          </button>
+        </section>
+      )}
+
       {project.status === "completed" && (
         <section className="card p-4 sm:p-5">
           <p className="text-sm font-semibold text-ink">Request a change</p>
@@ -346,7 +470,8 @@ export default function ProjectPage() {
 
       <Card title="Steps" description="Each task is written by one agent, in this order; the master checks the result at the end. Hover a value for details.">
         {hasTasks ? (
-          <Pipeline tasks={tasks} results={latest} agents={agents} acceptance={acceptance} projectStatus={project.status} live={live} />
+          <Pipeline tasks={tasks} results={latest} agents={agents} acceptance={acceptance} projectStatus={project.status} live={live}
+            canRerun={!running} rerunningTask={rerunning} onRerun={rerunStep} />
         ) : (
           <p className="text-sm text-muted">No tasks yet. Press "Decompose" above.</p>
         )}
@@ -360,6 +485,46 @@ export default function ProjectPage() {
           <Timeline tasks={tasks} results={latest} agents={agents} now={now} />
         </Card>
       </div>
+
+      {metrics && (
+        <Card title="Metrics" description="Every step: attempts, tokens, time, the gate before the commit and the tests it wrote.">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="text-muted">
+                <tr>
+                  <th className="py-1 pr-3 font-medium">Step</th>
+                  <th className="py-1 pr-3 font-medium">Attempts</th>
+                  <th className="py-1 pr-3 font-medium">Tokens</th>
+                  <th className="py-1 pr-3 font-medium">Time</th>
+                  <th className="py-1 pr-3 font-medium">Gate</th>
+                  <th className="py-1 pr-3 font-medium">Tests</th>
+                  <th className="py-1 font-medium">Failure</th>
+                </tr>
+              </thead>
+              <tbody>
+                {metrics.tasks.map((row) => (
+                  <tr key={row.task_id} className="border-t border-line">
+                    <td className="max-w-[16rem] truncate py-1.5 pr-3 text-ink" title={row.title}>{row.title}</td>
+                    <td className="py-1.5 pr-3">{row.attempt}</td>
+                    <td className="py-1.5 pr-3">{tokens(row.tokens_used)}</td>
+                    <td className="py-1.5 pr-3">{duration(row.duration_ms)}</td>
+                    <td className="py-1.5 pr-3" style={{ color: row.gate ? (row.gate.ok ? fg("ok") : fg("bad")) : undefined }}>
+                      {row.gate ? (row.gate.ok ? "passed" : "failed") : "-"}
+                    </td>
+                    <td className="py-1.5 pr-3">
+                      {row.tests ? `${row.tests.passed} pass / ${row.tests.failed} fail` : "-"}
+                    </td>
+                    <td className="py-1.5" style={{ color: row.failure_kind ? fg("bad") : undefined }}>{row.failure_kind ?? "-"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p className="mt-2 text-xs text-muted">
+            Totals: {metrics.totals.attempts} attempts · {tokens(metrics.totals.tokens)} tokens · {duration(metrics.totals.agent_time_ms)} agent time · {metrics.totals.completed} completed, {metrics.totals.failed} failed
+          </p>
+        </Card>
+      )}
 
       <div className="grid gap-5 xl:grid-cols-5">
         <Card title="Task reports" description="What the master asked for, and what the agent answered. Click a task to open it." className="xl:col-span-3">
@@ -382,6 +547,30 @@ export default function ProjectPage() {
                         <p className="text-xs font-medium text-muted">The master's instructions</p>
                         <p className="mt-1 whitespace-pre-wrap text-ink">{task.description}</p>
                       </div>
+                      {(task.target_files.length > 0 || task.acceptance.length > 0) && (
+                        <div>
+                          <p className="text-xs font-medium text-muted">Files and acceptance</p>
+                          <p className="mt-1 text-ink">{task.target_files.join(", ") || "its type's file"}</p>
+                          {task.acceptance.length > 0 && (
+                            <ul className="mt-1 list-disc space-y-0.5 pl-5 text-xs text-muted">
+                              {task.acceptance.map((command) => <li key={command}><code>{command}</code></li>)}
+                            </ul>
+                          )}
+                        </div>
+                      )}
+                      {task.failure_kind && (
+                        <p className="text-xs">
+                          Last failure: <span className="font-medium" style={{ color: fg("bad") }}>{task.failure_kind}</span>
+                        </p>
+                      )}
+                      {task.lessons.length > 0 && (
+                        <div>
+                          <p className="text-xs font-medium text-muted">Lessons of the earlier attempts</p>
+                          <ul className="mt-1 list-disc space-y-0.5 pl-5 text-xs text-muted">
+                            {task.lessons.map((lesson) => <li key={lesson} className="line-clamp-2" title={lesson}>{lesson}</li>)}
+                          </ul>
+                        </div>
+                      )}
                       {result && (
                         <div>
                           <p className="text-xs font-medium" style={{ color: fg(result.success ? "ok" : "bad") }}>
@@ -393,6 +582,21 @@ export default function ProjectPage() {
                           <p className="mt-1 text-xs text-muted">
                             Files: {result.files.map((f) => f.path).join(", ") || "none"} · {duration(result.duration_ms)} · {tokens(result.tokens_used)} tokens
                           </p>
+                        </div>
+                      )}
+                      {result?.gate && (
+                        <div>
+                          <p className="text-xs font-medium text-muted">Gate before the commit</p>
+                          <ul className="mt-1 space-y-0.5 text-xs">
+                            {result.gate.checks.map((check) => (
+                              <li key={check.name} style={{ color: check.ok ? fg("ok") : fg("bad") }}>
+                                {check.ok ? "✓" : "✗"} {check.name}{check.detail ? `: ${check.detail}` : ""}
+                              </li>
+                            ))}
+                          </ul>
+                          {result.gate.tests && (
+                            <p className="mt-1 text-xs text-muted">Tests: {result.gate.tests.summary}</p>
+                          )}
                         </div>
                       )}
                     </div>
@@ -414,6 +618,59 @@ export default function ProjectPage() {
       <details className="card p-4 text-sm">
         <summary className="cursor-pointer font-medium text-ink">Requirement text</summary>
         <pre className="mt-3 max-h-80 overflow-auto whitespace-pre-wrap font-sans text-sm text-muted">{project.requirement_text}</pre>
+      </details>
+
+      <Card title="Logs" description="Every attempt by every model, newest first: what it did, what was rejected and why, and how each try ended.">
+        {events && events.length > 0 ? (
+          <ol className="space-y-3">
+            {[...events].reverse().map((e) => {
+              const task = e.task_id ? tasks.find((t) => t.id === e.task_id) : undefined;
+              const agent = e.agent_id ? agents.find((a) => a.agent_id === e.agent_id) : undefined;
+              let text = e.message;
+              try {
+                const parsed = JSON.parse(e.message) as { summary?: string };
+                if (typeof parsed.summary === "string") text = parsed.summary;
+              } catch { /* a plain-text message */ }
+              const icon = e.type === "task_completed" ? "✓" : e.type === "task_failed" ? "✗" : e.type === "task_retry" ? "↻" : "•";
+              const tone = e.type === "task_completed" ? "font-bold text-ok" : e.type === "task_failed" ? "font-bold text-bad" : "font-bold text-muted";
+              return (
+                <li key={e.id} className="border-b border-line pb-3 text-sm last:border-b-0">
+                  <span className={tone}>{icon}</span>{" "}
+                  {agent && <span className="font-medium">{agent.name}</span>}
+                  {task && <span className="text-muted"> · {task.title}</span>}
+                  <span className="text-muted"> · {e.type}{e.created_at ? ` · ${stamp(e.created_at)}` : ""}</span>
+                  <p className="mt-1 whitespace-pre-wrap break-words">{text}</p>
+                </li>
+              );
+            })}
+          </ol>
+        ) : (data.results ?? []).length === 0 ? (
+          <p className="text-sm text-muted">No attempts yet.</p>
+        ) : (
+          <ol className="space-y-3">
+            {[...(data.results ?? [])].reverse().map((r, i) => {
+              const task = tasks.find((t) => t.id === r.task_id);
+              const agent = agents.find((a) => a.agent_id === r.agent_id);
+              return (
+                <li key={`${r.task_id}-${r.agent_id}-${i}`} className="border-b border-line pb-3 text-sm last:border-b-0">
+                  <span className={r.success ? "font-bold text-ok" : "font-bold text-bad"}>
+                    {r.success ? "✓" : "✗"}
+                  </span>{" "}
+                  <span className="font-medium">{agent?.name ?? r.agent_id}</span>
+                  <span className="text-muted"> · {task?.title ?? r.task_id}</span>
+                  <span className="text-muted"> · {tokens(r.tokens_used)} written · {duration(r.duration_ms)}</span>
+                  {r.failure_kind && <span className="text-muted"> · {r.failure_kind}</span>}
+                  <p className="mt-1 whitespace-pre-wrap break-words">{r.success ? r.summary : (r.error ?? r.summary)}</p>
+                </li>
+              );
+            })}
+          </ol>
+        )}
+      </Card>
+
+      <details className="card p-4 text-sm">
+        <summary className="cursor-pointer font-medium text-ink">Project map (symbols and routes)</summary>
+        <pre className="mt-3 max-h-96 overflow-auto whitespace-pre-wrap text-xs text-muted">{map || "No Python files yet."}</pre>
       </details>
     </>
   );

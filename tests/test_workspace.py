@@ -1,6 +1,5 @@
 """S2-05: generated files are durable and isolated by project and run."""
 
-from pathlib import Path
 import subprocess
 import sys
 

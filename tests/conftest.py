@@ -3,15 +3,27 @@
 Keeps tests away from the real database (data/dap.db) and from a real LLM.
 """
 
+import atexit
 import os
 from pathlib import Path
 
-TEST_DB = Path("data/test.db")
+# One database file per test run: two pytest processes at the same time (two
+# members, two agents, a CI run next to a local one) used to share data/test.db,
+# delete each other's tables at import and fail with "attempt to write a readonly
+# database". Subprocesses of the tests inherit DATABASE_URL and use the same file;
+# it is removed when the run ends.
+TEST_DB = Path("data") / f"test-{os.getpid()}.db"
 TEST_DB.parent.mkdir(exist_ok=True)
 TEST_DB.unlink(missing_ok=True)
+atexit.register(TEST_DB.unlink, missing_ok=True)
 
 os.environ["DATABASE_URL"] = f"sqlite:///./{TEST_DB.as_posix()}"
 os.environ["LLM_MOCK"] = "1"
+# The tests must not inherit the operator's .env choices: RUN_MODE changes the
+# order tasks run in (parallel starts testing while frontend still runs), which
+# makes payload-order tests flaky. The parallel test sets it itself with
+# monkeypatch; load_dotenv cannot override an existing variable.
+os.environ["RUN_MODE"] = "sequential"
 
 import httpx  # noqa: E402
 import pytest  # noqa: E402

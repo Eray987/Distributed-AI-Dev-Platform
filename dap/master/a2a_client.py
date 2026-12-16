@@ -72,7 +72,7 @@ def send_task(url: str, payload: DapTaskPayload, token: str) -> A2ATask:
             role="ROLE_USER",
             context_id=payload.project_id,
             parts=[Part(text=payload.title),
-                   Part(data=payload.model_dump(mode="json"), media_type="application/json")],
+                   Part(data=payload.to_wire(), media_type="application/json")],
         ),
         configuration=SendMessageConfiguration(return_immediately=True),
     )

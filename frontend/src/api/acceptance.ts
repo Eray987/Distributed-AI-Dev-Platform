@@ -19,6 +19,8 @@ export interface AcceptanceReport {
   failed: number;
   rules: number;
   checks: AcceptanceCheck[];
+  // The generated test suite, run in the same check: reported, not fatal.
+  tests: { ok: boolean; summary: string; failed: string[] } | null;
 }
 
 export const ACCEPTANCE_FILE = "acceptance.json";

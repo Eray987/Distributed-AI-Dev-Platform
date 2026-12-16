@@ -33,7 +33,7 @@ def load_env(env_file: str | None = None) -> None:
     load_dotenv(env_file, override=True)
 
 
-@dataclass(frozen=True)
+@dataclass
 class WorkerSettings:
     master_url: str
     agent_token: str
@@ -50,6 +50,11 @@ class WorkerSettings:
     worker_host: str
     worker_port: int
     worker_public_url: str  # empty: see resolve_public_url()
+    # Sprint 5: the token the master issued for this agent at registration. Empty
+    # until the first register; it replaces agent_token for the master's endpoints
+    # and for this worker's own A2A server (a leaked shared token then only helps
+    # an attacker until the agent registers again and the token rotates).
+    issued_token: str = ""
 
     @property
     def api_url(self) -> str:

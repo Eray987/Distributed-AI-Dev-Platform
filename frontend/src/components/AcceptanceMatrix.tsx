@@ -115,6 +115,12 @@ export default function AcceptanceMatrix({ report }: { report: AcceptanceReport 
           </span>
         ))}
       </p>
+      {report.tests && (
+        <p className="text-xs" style={{ color: report.tests.ok ? fg("ok") : fg("warn") }}
+           title={report.tests.failed.join("\n")}>
+          Generated tests: {report.tests.summary}
+        </p>
+      )}
     </div>
   );
 }

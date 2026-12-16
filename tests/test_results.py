@@ -80,8 +80,7 @@ def test_result_saves_payload_files_status_and_one_event(store, task_result):
         assert json.loads(history.message)["run_id"] == "run-1"
 
 
-def test_delivery_retry_is_idempotent_and_changed_result_is_rejected(store, task_result, tmp_path):
-    root = tmp_path / "workspace"
+def test_delivery_retry_is_idempotent_and_changed_result_is_rejected(store, task_result):
     results.store_task_result(task_result, run_id="run-1")
     original_task = repositories.get_task(task_result.task_id)
     assert results.store_task_result(task_result, run_id="run-1") == task_result

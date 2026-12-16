@@ -50,7 +50,7 @@ _RECORDS = re.compile(r"Records: (.+?)\. This task covers all of them\.")
 
 # Runs in the copied application folder; argv[1] is the JSON list of expected records.
 _SCRIPT = r'''
-import datetime, json, random, re, sys, tempfile
+import datetime, json, random, re, subprocess, sys, tempfile
 from urllib.parse import quote
 from pathlib import Path
 sys.path.insert(0, ".")
@@ -76,6 +76,12 @@ try:
     from backend.main import app
     client = TestClient(app, raise_server_exceptions=False)
     result["started"] = True
+    # The login pack: keep the session, so the admin-only routes can be tried too.
+    try:
+        client.post("/api/auth/login",
+                    json={"email": "admin@example.com", "password": "admin123"})
+    except Exception:
+        pass
 except BaseException as exc:
     result["error"] = f"{type(exc).__name__}: {exc}"[:500]
     finish()
@@ -96,9 +102,29 @@ def call(record, step, method, path, expected, body=None):
     detail = f"{method} {path} -> {response.status_code}"
     if response.status_code in expected:
         return add(record, step, "pass", detail), response
-    if response.status_code == 400:
+    if response.status_code in (400, 409):
         return add(record, step, "rule", f"{detail} {response.text[:160]}"), response
     return add(record, step, "fail", f"{detail} {response.text[:160]}"), response
+
+
+def as_json(response):
+    """The answer's JSON body, or None when it is not JSON (the check must go on)."""
+    try:
+        return response.json()
+    except Exception:
+        return None
+
+
+def rows_of(body):
+    """The records of a list answer, unwrapping a requirement's own envelope
+    (for example {"count": n, "books": [...]}); anything else is returned as-is."""
+    if isinstance(body, list):
+        return body
+    if isinstance(body, dict):
+        for value in body.values():
+            if isinstance(value, list):
+                return value
+    return body
 
 
 def skip(record, steps):
@@ -111,8 +137,14 @@ try:
     ok = page.status_code == 200 and "<html" in page.text.lower()
     add(None, "page", "pass" if ok else "fail", f"GET / -> {page.status_code}")
 except Exception as exc:
+    page = None
     add(None, "page", "fail", f"GET / -> {type(exc).__name__}: {exc}")
 call(None, "stats", "GET", "/api/stats", (200,))
+
+def plural(one):
+    if one.endswith("y") and not one.endswith(("ay", "ey", "oy", "uy")):
+        return one[:-1] + "ies"
+    return one + ("es" if one.endswith(("s", "x", "ch", "sh")) else "s")
 
 try:
     schema = client.get("/openapi.json").json()
@@ -120,11 +152,16 @@ except Exception as exc:
     add(None, "routes", "fail", f"GET /openapi.json -> {type(exc).__name__}: {exc}")
     finish()
 paths = schema.get("paths", {})
+expected = set(json.loads(sys.argv[1]))
 found = [m.group(1) for p in paths if (m := re.fullmatch(r"/api/([a-z][a-z0-9_]*)", p))
          and m.group(1) != "stats" and "get" in paths[p]]
-for name in json.loads(sys.argv[1]):
-    if name not in found:
+record_names = list(found)  # the record loop below reuses the name "found" for a bool
+for name in expected:
+    # The plan may name a record in the singular: "student" for /api/students (trial 7
+    # of 8 December, whose repair task then could not change anything right).
+    if name not in found and plural(name) not in found:
         add(name, "routes", "fail", f"no GET /api/{name} route for this record of the plan")
+expected |= {plural(name) for name in expected}
 
 
 def item_path(name):
@@ -148,20 +185,53 @@ def follow(part):
 
 def first_id(things):
     try:
-        rows = client.get(f"/api/{things}").json()
+        rows = rows_of(client.get(f"/api/{things}").json())
         return rows[0]["id"] if rows else 1
     except Exception:
         return 1
 
 
-def plural(one):
-    if one.endswith("y") and not one.endswith(("ay", "ey", "oy", "uy")):
-        return one[:-1] + "ies"
-    return one + ("es" if one.endswith(("s", "x", "ch", "sh")) else "s")
+
+_PIECE = re.compile(r"(\\d|\\w|\[[^\]]+\]|\\.|[^\\\[\](){}|*+?^$.])"
+                    r"(\{(\d+)(?:,(\d*))?\}|\+|\*|\?)?")
 
 
-def value(name, part):
+def from_pattern(pattern):
+    r"""A text that fits a simple pattern such as ^\d{3}-\d{4}$ or ^[A-Z]{2}\d+$.
+
+    Trial 15 of 9 December: the backend gave the phone number a format of its own,
+    and every made-up value was refused. None when the pattern is not that simple
+    (alternatives, groups): the other values are tried then.
+    """
+    body = pattern.removeprefix("^").removesuffix("$")
+    text, position = "", 0
+    while position < len(body):
+        match = _PIECE.match(body, position)
+        if not match:
+            return None
+        atom, quantifier, low = match.group(1), match.group(2), match.group(3)
+        count = int(low) if low else (0 if quantifier in ("*", "?") else 1)
+        if atom == r"\d":
+            sample = "7"
+        elif atom == r"\w":
+            sample = "a"
+        elif atom.startswith("["):
+            inside = atom[1:-1]
+            sample = ("7" if "0-9" in inside or r"\d" in inside else
+                      "A" if "A-Z" in inside else "a" if "a-z" in inside else inside[:1])
+        else:
+            sample = atom[-1]  # a literal, or an escaped one such as \.
+        text += sample * count
+        position = match.end()
+    return text if re.search(pattern, text) else None
+
+
+def value(name, part, realistic=False):
+    """A value the request model accepts. realistic: the second try, for a create
+    that a rule refused (trial 6 of 8 December: "Student number must be exactly 9
+    digits" refused 1 and "Check ..."): a 9-digit number, a grade in the middle."""
     part, low = follow(part), name.lower()
+    numbered = any(word in low for word in ("number", "phone", "code", "_no"))
     kind, fmt = part.get("type"), part.get("format", "")
     if "enum" in part:
         return part["enum"][0]
@@ -172,6 +242,9 @@ def value(name, part):
                    if c.strip().strip("^$")] if re.fullmatch(r"\^?\([^)]+\)\$?", pattern) else []
         if choices:
             return choices[0]
+        made = from_pattern(pattern)
+        if made is not None:
+            return made
     if "default" in part and part["default"] is not None:
         return part["default"]
     if kind in ("integer", "number"):
@@ -179,8 +252,12 @@ def value(name, part):
             return first_id(plural(low[:-3]))
         low_limit = part.get("minimum", part.get("exclusiveMinimum", 0))
         number = max(1, low_limit + (1 if "exclusiveMinimum" in part else 0))
+        if realistic:
+            number = random.randint(100000000, 999999999) if numbered else 50
         if "maximum" in part:
             number = min(number, part["maximum"])
+            if realistic:
+                number = max(low_limit, (low_limit + part["maximum"]) // 2)
         return number if kind == "integer" else float(number)
     if kind == "boolean":
         return False
@@ -197,25 +274,40 @@ def value(name, part):
         return "12:00"
     if fmt == "email" or "email" in low:
         return f"check{random.randint(1000, 9999)}@example.com"
+    if realistic and numbered:
+        return str(random.randint(10 ** 8, 10 ** 9 - 1))[: part.get("maxLength", 9)]
     text = f"Check {low.replace('_', ' ')} {random.randint(1000, 9999)}"
     if part.get("maxLength"):
         text = text[: part["maxLength"]]
     return text.ljust(part.get("minLength", 0), "x")
 
 
-def body_for(path, method):
+def body_for(path, method, realistic=False):
     operation = paths.get(path, {}).get(method, {})
     content = operation.get("requestBody", {}).get("content", {}).get("application/json", {})
     model = follow(content.get("schema", {}))
-    return {name: value(name, part) for name, part in model.get("properties", {}).items()}
+    return {name: value(name, part, realistic)
+            for name, part in model.get("properties", {}).items()}
 
 
 for name in found:
     steps = ["list", "search", "create", "get", "update", "delete", "gone"]
     base = f"/api/{name}"
+    if name not in expected and "post" not in paths.get(base, {}):
+        # A helper route (the audit log, a report), not a record: no CRUD expected.
+        outcome, response = call(name, "list", "GET", base, (200,))
+        continue
     outcome, response = call(name, "list", "GET", base, (200,))
-    if outcome == "pass" and not isinstance(response.json(), list):
-        result["checks"][-1].update(result="fail", detail=f"GET {base} answers no list")
+    if outcome == "pass":
+        answer = as_json(response)
+        if not isinstance(answer, list):
+            # A wrapper object instead of the list itself: in backend/main.py the route
+            # must return the list itself (return database.list_<things>(search)).
+            shape = (f"an object with the keys {sorted(answer)}" if isinstance(answer, dict)
+                     else type(answer).__name__)
+            result["checks"][-1].update(result="fail", detail=(
+                f"GET {base} answers {shape}, not a list: in backend/main.py the route must "
+                f"return the list itself (return database.list_{name}(search)), not wrap it"))
     call(name, "search", "GET", f"{base}?search=a", (200,))
     if "post" not in paths.get(base, {}):
         add(name, "create", "fail", f"no POST {base} route")
@@ -223,6 +315,11 @@ for name in found:
         continue
     body = body_for(base, "post")
     outcome, response = call(name, "create", "POST", base, (200, 201), body)
+    realistic = outcome == "rule"
+    if realistic:  # a rule refused the made-up values: once more with realistic ones
+        result["checks"].pop()
+        body = body_for(base, "post", realistic=True)
+        outcome, response = call(name, "create", "POST", base, (200, 201), body)
     new_id = None
     if outcome == "pass":
         try:
@@ -237,7 +334,7 @@ for name in found:
         continue
     # The search must really filter: the record it just created is findable by a value
     # of it, and a search that matches nothing does not answer every record.
-    body_of = response.json() if outcome == "pass" else {}
+    body_of = as_json(response) if outcome == "pass" else {}
     needles = [v for v in body_of.values() if isinstance(v, str) and len(v.strip()) >= 3]
     if not needles:
         add(name, "search", "skipped", "the created record has no text field to search")
@@ -246,7 +343,7 @@ for name in found:
         for needle in needles:
             outcome_s, response_s = call(name, "search", "GET",
                                          f"{base}?search={quote(needle)}", (200,))
-            rows = response_s.json() if outcome_s == "pass" else None
+            rows = rows_of(as_json(response_s)) if outcome_s == "pass" else None
             if isinstance(rows, list) and any(
                     isinstance(r, dict) and r.get("id") == new_id for r in rows):
                 found = True
@@ -254,7 +351,7 @@ for name in found:
             add(name, "search", "fail", f"GET {base}?search=... does not find the record "
                 "it just created: the search must filter a text column")
         outcome_s, response_s = call(name, "search", "GET", f"{base}?search=zzqxjv77", (200,))
-        rows = response_s.json() if outcome_s == "pass" else None
+        rows = rows_of(as_json(response_s)) if outcome_s == "pass" else None
         if isinstance(rows, list) and any(
                 isinstance(r, dict) and r.get("id") == new_id for r in rows):
             add(name, "search", "fail", f"GET {base}?search=... ignores the search: "
@@ -267,7 +364,7 @@ for name in found:
     one = re.sub(r"\{[^}]+\}", str(new_id), item)
     call(name, "get", "GET", one, (200,))
     if "put" in paths[item]:
-        call(name, "update", "PUT", one, (200,), body_for(item, "put") or body)
+        call(name, "update", "PUT", one, (200,), body_for(item, "put", realistic) or body)
     else:
         add(name, "update", "fail", f"no PUT {item} route")
     if "delete" in paths[item]:
@@ -279,6 +376,51 @@ for name in found:
     else:
         add(name, "delete", "fail", f"no DELETE {item} route")
         skip(name, ["gone"])
+
+# The page's own forms: what the browser sends must be accepted by the API. The
+# earlier checks used bodies the master built from the schema; this one uses the
+# field names of the page, so a form that posts the wrong fields is caught too.
+for table, inner in re.findall(r'<form[^>]*id="form-([a-z_]+)"[^>]*>(.*?)</form>',
+                               page.text if page is not None else "", re.S | re.I):
+    if table not in record_names:
+        continue
+    fields = re.findall(r'<(?:input|select|textarea)[^>]*name="([^"]+)"', inner, re.I)
+    operation = paths.get(f"/api/{table}", {}).get("post", {})
+    model = follow(operation.get("requestBody", {}).get("content", {})
+                   .get("application/json", {}).get("schema", {}))
+    properties = model.get("properties", {})
+    body = {field: (value(field, properties[field]) if field in properties
+                    else "Check value")
+            for field in fields if field != "id"}
+    try:
+        response = client.post(f"/api/{table}", json=body)
+    except Exception as exc:
+        add(table, "form", "fail", f"the page form crashes: {type(exc).__name__}: {exc}")
+        continue
+    if response.status_code in (200, 201):
+        add(table, "form", "pass",
+            f"the page's form POST /api/{table} with {sorted(body)} -> {response.status_code}")
+    elif response.status_code == 400:
+        add(table, "form", "rule",
+            f"the page's form POST /api/{table} -> 400 {response.text[:120]}")
+    else:
+        add(table, "form", "fail",
+            f"the page's form POST /api/{table} with {sorted(body)} -> "
+            f"{response.status_code} {response.text[:160]}")
+
+# The generated test suite is part of the result: the app may start and still
+# break its own tests. A failure is reported, not fatal (the project's rules say
+# the app only has to start), so the UI and the escalation step can see it.
+try:
+    done = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests"],
+                          capture_output=True, text=True, timeout=120)
+    lines = [line for line in done.stdout.strip().splitlines() if line.strip()]
+    result["tests"] = {"ok": done.returncode == 0,
+                       "summary": (lines[-1] if lines else "no output")[:300],
+                       "failed": [line for line in lines if line.startswith("FAILED")][:8]}
+except Exception as exc:
+    result["tests"] = {"ok": False, "summary": f"{type(exc).__name__}: {exc}"[:300],
+                       "failed": []}
 finish()
 '''
 
@@ -295,7 +437,7 @@ def expected_records(tasks: list[Task]) -> list[str]:
 
 def _not_started(error: str) -> dict:
     return {"started": False, "error": error, "summary": "the application does not start",
-            "passed": 0, "failed": 0, "rules": 0, "checks": []}
+            "passed": 0, "failed": 0, "rules": 0, "checks": [], "tests": None}
 
 
 def run(folder: Path, records: list[str]) -> dict:

@@ -14,6 +14,12 @@
   the page for its mood; style.css does the colors. Do not write your own colors.
 
   Rules for the layout (keep the shell structure of this file):
+  - The requirement's own structure wins over this shell: if it defines its own
+    pages, headings, labels, link texts and messages, build exactly those, with
+    the texts verbatim (each page a <section> reached from the shared navigation,
+    the first page it names shown at /), its result counts and empty-result text,
+    and only the controls it asks for. The dashboard, statistics and Edit/Delete
+    below are only for requirements that ask for them.
   - <aside class="sidebar"> with the brand (the application name) and <nav id="nav">
     with a Dashboard link first (<a href="#dashboard">Dashboard</a>) then one
     <a href="#section-..."> per section. The sidebar switches sections like pages:
@@ -32,7 +38,9 @@
         name= the API field names, the right type (text, number, date, email, select,
         textarea, checkbox) and required where needed, a hidden <input name="id"> for
         editing, a submit button and a <button type="button" class="secondary"
-        data-reset>Cancel</button>;
+        data-reset>Cancel</button>. Every required field of the create model is in the
+        form, including a <select name="<thing>_id"> for every linked record (fill it
+        from the list route): a missing field makes the create answer 422;
       and an empty <div id="list-<things>"></div> for the table.
   - Interface text in English; the page title and <h1> name the application.
 

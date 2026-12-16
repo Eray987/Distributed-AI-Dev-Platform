@@ -15,7 +15,8 @@ Paths are relative to /api/v1 (see docs/contracts/PROJECT_CONTRACT.md):
         can show whether the master reaches the worker (the direction tasks go).
         404: unknown agent or no A2A address; 502: the worker does not answer.
 
-register and heartbeat need the "X-Agent-Token" header to equal AGENT_TOKEN;
+register needs the shared "X-Agent-Token" (or, when re-registering, the agent's
+own issued token); heartbeat accepts the shared token or the agent's own token;
 otherwise the answer is 401 with {"detail": "..."}. GET /agents needs no token.
 """
 
@@ -39,15 +40,51 @@ def require_agent_token(x_agent_token: str | None = Header(default=None)) -> Non
         raise HTTPException(status_code=401, detail="Missing or wrong X-Agent-Token")
 
 
-@router.post("/register", response_model=Agent, dependencies=[Depends(require_agent_token)])
-def register_agent(body: AgentRegister) -> Agent:
-    return repositories.upsert_agent(body)
+def _authorize_agent(agent_id: str, x_agent_token: str | None) -> None:
+    """The shared AGENT_TOKEN or THIS agent's own issued token (Sprint 5) is accepted.
+
+    One leaked token must not grant access to every agent: each registration mints
+    a fresh token that only answers for its own agent_id, and registering again
+    rotates it. A worker that lost its token (master restarted) registers again
+    with its old token, which is accepted only for its own agent_id.
+    """
+    expected = get_settings().agent_token
+    if x_agent_token is not None and secrets.compare_digest(
+        x_agent_token.encode(), expected.encode()
+    ):
+        return
+    own = repositories.get_agent_token(agent_id)
+    if (
+        own
+        and x_agent_token is not None
+        and secrets.compare_digest(x_agent_token.encode(), own.encode())
+    ):
+        return
+    raise HTTPException(status_code=401, detail="Missing or wrong X-Agent-Token")
+
+
+def require_known_agent_token(agent_id: str, x_agent_token: str | None = Header(default=None)) -> None:
+    _authorize_agent(agent_id, x_agent_token)
+
+
+@router.post("/register", response_model=Agent)
+def register_agent(
+    body: AgentRegister, x_agent_token: str | None = Header(default=None)
+) -> Agent:
+    _authorize_agent(body.agent_id, x_agent_token)
+    agent = repositories.upsert_agent(body)
+    # Sprint 5: every registration mints a fresh token for this agent alone; the
+    # worker answers heartbeats and its A2A server with it from then on.
+    token = secrets.token_urlsafe(24)
+    if repositories.set_agent_token(agent.agent_id, token):
+        agent.issued_token = token
+    return agent
 
 
 @router.post(
     "/{agent_id}/heartbeat",
     response_model=HeartbeatAck,
-    dependencies=[Depends(require_agent_token)],
+    dependencies=[Depends(require_known_agent_token)],
 )
 def heartbeat(agent_id: str, body: Heartbeat) -> HeartbeatAck:
     if not repositories.touch_heartbeat(agent_id, body.status, body.current_task_id):

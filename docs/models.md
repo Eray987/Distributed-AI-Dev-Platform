@@ -167,7 +167,7 @@ takes about 10 seconds. agent-hamza runs the same model as a worker.
 | Agent | Model | coding | reasoning | context | Speed (tok/s) |
 | --- | --- | --- | --- | --- | --- |
 | agent-eray | qwen2.5-coder:7b | 100 | 50 | 100 | 6.0 |
-| agent-hamza | gemma-4-26b-a4b-iq2_xxs (llama.cpp) | 100 | 100 | 100 | 89.6 |
+| agent-hamza | gemma-4-26b-a4b-iq2_xxs (llama.cpp, until 26 November) | 100 | 100 | 100 | 89.6 |
 | agent-fatma | qwen2.5-coder:3b | 100 | 0 | 100 | 2.1 |
 | agent-can | qwen2.5-coder:7b | 100 | 50 | 100 | 7.4 |
 | agent-abdurrahman | qwen3:4b | 100 | 100 | 100 | 54.2 |
@@ -187,7 +187,8 @@ measured reasoning results above are kept where they separate the models.
 
 | Agent | Model | coding | reasoning | context | Why |
 | --- | --- | --- | --- | --- | --- |
-| agent-hamza | gemma-4-26b-a4b-iq2_xxs | 90 | 90 | 90 | 26B mixture of experts, by far the largest and the fastest; 2-bit quantization costs a little |
+| agent-hamza | bonsai-2.5-27b | 90 | 90 | 90 | current model (since 26 November, `LLM_MODEL=bonsai-2.5-27b`). 27B, fastest of the six (~62–64 tok/s, measured during Sprint 4); the scores keep the reasoning the old five-question run measured and the size justifies the top row |
+| agent-hamza (older) | gemma-4-26b-a4b-iq2_xxs | 90 | 90 | 90 | the model before the change; 26B mixture of experts, ~89.6 tok/s |
 | agent-eray | qwen2.5-coder:7b | 80 | 55 | 70 | 7B code model; reasoning measured 50 |
 | agent-can | qwen2.5-coder:7b | 80 | 55 | 70 | same model as agent-eray |
 | agent-okan | qwen2.5-coder:7b-instruct-q3_K_M | 75 | 50 | 65 | same model, stronger (3-bit) quantization |
@@ -196,6 +197,29 @@ measured reasoning results above are kept where they separate the models.
 
 With all six online, `/assign` gives database and frontend to agent-hamza, backend
 to agent-eray (role bonus) and testing to agent-abdurrahman (role bonus).
+
+### Mixed 27B and 9B models (9 December 2026)
+
+Since the team moved to newer models, some PCs run a 27B model and others a 9B
+one. The master only knows the difference through the three `AGENT_CAP_*`
+values in each worker's `.env`, so they must follow the model, not the person:
+
+| Model size | coding | reasoning | context | Why |
+| --- | --- | --- | --- | --- |
+| about 27B | 90 | 90 | 85 | largest model: fewest mistakes on the long files |
+| about 9B | 65 | 60 | 60 | about a third of the size; good for the short cards |
+
+A 25-point gap is more than the role bonus (10) and one queued task (15), so:
+
+- the key cards (both database cards and the page layout, contract section 8)
+  go to the 27B model even when it has a queue;
+- the other cards spread over the 9B models as before (role bonus and queue);
+- a card that fails on a 9B model is retried on the strongest model left, the
+  27B one (contract section 8, "Key cards").
+
+With every PC on the same scores nothing changes: the selection stays the
+section 8 formula. When a PC changes its model, set its three values again here
+and in its `.env`.
 
 ### Extra run: gemma4-26b-a4b (Hamza-PC, 24 October)
 

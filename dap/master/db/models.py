@@ -58,6 +58,9 @@ class AgentModel(Base):
     registered_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     last_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     a2a_url: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Sprint 5: the token the master issued for THIS agent (register answers with it
+    # in the X-Agent-Issued-Token header). Null: the shared AGENT_TOKEN is still used.
+    issued_token: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
 class ProjectModel(Base):
@@ -69,6 +72,10 @@ class ProjectModel(Base):
     status: Mapped[ProjectStatus] = mapped_column(enum_column(ProjectStatus, "project_status"))
     # The visual style of the application (style.css themes; default modern).
     style: Mapped[str] = mapped_column(String, default="modern", server_default="modern")
+    # The chosen feature packs (templates/features/), as JSON.
+    features: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    # The reflection brief: goal, records, rules, actions, assumptions (JSON).
+    reflection: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
@@ -87,6 +94,12 @@ class TaskModel(Base):
     assigned_agent_id: Mapped[str | None] = mapped_column(ForeignKey("agents.agent_id"))
     assignment_reason: Mapped[str | None] = mapped_column(Text)
     attempt: Mapped[int] = mapped_column(Integer)
+    # File-scoped cards (Sprint 5): what it writes, how it is accepted, why it failed.
+    target_files: Mapped[list[str] | None] = mapped_column(JSON, default=list, nullable=True)
+    acceptance: Mapped[list[str] | None] = mapped_column(JSON, default=list, nullable=True)
+    stage: Mapped[str | None] = mapped_column(String, nullable=True)
+    failure_kind: Mapped[str | None] = mapped_column(String, nullable=True)
+    lessons: Mapped[list[str] | None] = mapped_column(JSON, default=list, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     remote_task_id: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -127,6 +140,8 @@ class TaskResultModel(Base):
     error: Mapped[str | None] = mapped_column(Text)
     duration_ms: Mapped[int] = mapped_column(Integer)
     tokens_used: Mapped[int] = mapped_column(Integer)
+    failure_kind: Mapped[str | None] = mapped_column(String, nullable=True)
+    gate: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
     )

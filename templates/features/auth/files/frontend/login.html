@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en" data-theme="modern">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Log in</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <main class="page">
+      <form id="login-form" class="card" style="max-width: 24rem; margin: 10vh auto;">
+        <h1 style="font-size: 1.25rem; font-weight: 600;">Log in</h1>
+        <p class="muted" style="margin: .25rem 0 1rem; font-size: .875rem;">
+          The first account: admin@example.com / admin123
+        </p>
+        <label for="email">Email</label>
+        <input id="email" class="input" type="email" value="admin@example.com" required />
+        <label for="password" style="display: block; margin-top: .75rem;">Password</label>
+        <input id="password" class="input" type="password" required />
+        <p id="error" role="alert" style="color: #b42318; font-size: .875rem; min-height: 1.2rem;"></p>
+        <button class="btn btn-primary" type="submit" style="width: 100%;">Log in</button>
+      </form>
+    </main>
+    <script>
+      document.getElementById("login-form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const answer = await fetch("/api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            email: document.getElementById("email").value,
+            password: document.getElementById("password").value,
+          }),
+        });
+        if (answer.ok) {
+          location.href = "/";
+          return;
+        }
+        let detail = "Wrong email or password";
+        try { detail = (await answer.json()).detail || detail; } catch (e) { /* keep it */ }
+        document.getElementById("error").textContent = detail;
+      });
+    </script>
+  </body>
+</html>

@@ -50,6 +50,9 @@ def db(tmp_path, monkeypatch):
     monkeypatch.setattr(integrator, "WORKSPACE_ROOT", tmp_path / "workspace")
     monkeypatch.setattr(integrator, "TEMPLATE_DIR", tmp_path / "no-template")
     monkeypatch.setattr(acceptance, "check", lambda pid, records=(): dict(STARTED))
+    # The gate is tested on its own; here the fake files are not an application.
+    monkeypatch.setattr(orchestrator.gate, "check",
+                        lambda pid, files: {"ok": True, "checks": [], "tests": None})
     yield
     engine.dispose()
 
@@ -218,6 +221,24 @@ def test_an_unreachable_worker_fails_the_task_after_three_tries(db):
     assert fake.tasks["remote-0"][1] == 3
 
 
+def test_a_worker_that_becomes_unreachable_is_retried_on_another(db):
+    agent("a1"), agent("a2")
+    pid, _ = project(("db", TaskType.DATABASE, [], "a1"))
+    fake = FakeA2A()
+    answer = fake.get_task
+
+    def get_task(url, remote_id, token):
+        if url == "http://a1:9000":
+            raise A2AError("worker not reachable")
+        return answer(url, remote_id, token)
+
+    fake.get_task = get_task
+    assert orchestrator.run_project(pid, client=fake, poll_interval=0) == ProjectStatus.COMPLETED
+    task = repositories.list_tasks(pid)[0]
+    assert task.attempt == 2
+    assert task.assigned_agent_id == "a2"
+
+
 def test_an_offline_agent_is_replaced_by_an_online_one(db):
     agent("gone"), agent("here")
     repositories.touch_heartbeat("gone", AgentStatus.OFFLINE, None)
@@ -346,8 +367,9 @@ def test_a_task_gets_the_files_of_every_earlier_task_in_its_chain(db):
     fake = FakeA2A()
     orchestrator.run_project(pid, client=fake, poll_interval=0)
     testing = [p for _, p in fake.sent if p.type.value == "testing"][0]
+    # The tests call the API; the page is left out of the testing prompt on purpose.
     assert sorted(f.path for f in testing.dependency_files) == [
-        "backend/database.py", "backend/main.py", "frontend/index.html"]
+        "backend/database.py", "backend/main.py"]
 
 
 def test_parallel_mode_starts_testing_while_frontend_still_runs(db, monkeypatch):
@@ -411,3 +433,62 @@ def test_cancel_closes_a_run_the_master_lost_and_refuses_an_idle_project(db):
     client = TestClient(app)
     assert client.post(f"/api/v1/projects/{pid}/cancel").status_code == 409
     assert client.post("/api/v1/projects/nope/cancel").status_code == 404
+
+
+def test_two_tasks_never_edit_the_same_file_at_once(db):
+    agent("a1"), agent("a2")
+    created = repositories.create_project(ProjectCreate(
+        name="Shared", requirement_text="A small app with one shared file."))
+    first, second = str(uuid4()), str(uuid4())
+    repositories.create_tasks(created.id, [
+        TaskCreate(id=first, title="first", description="d", type=TaskType.DATABASE,
+                   target_files=["backend/shared.py"]),
+        TaskCreate(id=second, title="second", description="d", type=TaskType.BACKEND,
+                   target_files=["backend/shared.py"]),
+    ])
+    repositories.assign_task(first, "a1", "test")
+    repositories.assign_task(second, "a2", "test")
+    fake = FakeA2A(polls=2)
+    assert orchestrator.run_project(created.id, client=fake,
+                                    poll_interval=0) == ProjectStatus.COMPLETED
+    # The second task is sent only after the first one finished with the file.
+    assert fake.events.index(("done", "database")) < fake.events.index(("send", "backend"))
+
+
+def test_a_retry_gets_the_error_of_the_earlier_attempt(db):
+    agent("a1"), agent("a2")
+    pid, _ = project(("db", TaskType.DATABASE, [], "a1"))
+    fake = FakeA2A(fail=("database",))
+    assert orchestrator.run_project(pid, client=fake,
+                                    poll_interval=0) == ProjectStatus.FAILED
+    assert len(fake.sent) == 3  # a1, then the other agent, then a1 again
+    assert any("model broke" in error for error in fake.sent[1][1].previous_errors)
+    (task,) = repositories.list_tasks(pid)
+    assert task.failure_kind == "worker"
+    assert task.lessons  # what failed is kept for the next attempt
+
+
+def test_a_failed_acceptance_runs_one_automatic_revision(db, monkeypatch):
+    agent("a1"), agent("a2")
+    pid, _ = project(*APP)
+    one_fail = {**STARTED, "summary": "2 of 3 checks passed", "passed": 2, "failed": 1,
+                "checks": [{"record": "items", "step": "create", "result": "fail",
+                            "detail": "POST /api/items -> 500"}]}
+    reports = iter([one_fail, dict(STARTED)])
+    monkeypatch.setattr(acceptance, "check", lambda pid, records=(): dict(next(reports)))
+    fake = FakeA2A()
+    assert orchestrator.run_project(pid, client=fake,
+                                    poll_interval=0) == ProjectStatus.COMPLETED
+    assert any(payload.type == TaskType.REVISION for _, payload in fake.sent)
+
+
+def test_a_second_failed_acceptance_fails_the_project_after_one_revision(db, monkeypatch):
+    agent("a1"), agent("a2")
+    pid, _ = project(*APP)
+    bad = {**STARTED, "summary": "2 of 3 checks passed", "passed": 2, "failed": 1,
+           "checks": [{"record": "items", "step": "create", "result": "fail",
+                       "detail": "POST /api/items -> 500"}]}
+    monkeypatch.setattr(acceptance, "check", lambda pid, records=(): dict(bad))
+    fake = FakeA2A()
+    assert orchestrator.run_project(pid, client=fake, poll_interval=0) == ProjectStatus.FAILED
+    assert len([p for _, p in fake.sent if p.type == TaskType.REVISION]) == 1

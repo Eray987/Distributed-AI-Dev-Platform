@@ -26,7 +26,7 @@ def test_project_command_decomposes_and_assigns(capsys, monkeypatch):
                     client=client)
     out = capsys.readouterr().out
     assert code == 0
-    assert "Build REST API" in out and "cli-agent" in out and "S=" in out
+    assert "Backend: CRUD routes for every record" in out and "cli-agent" in out and "S=" in out
 
 
 def test_project_command_reports_server_errors(monkeypatch):

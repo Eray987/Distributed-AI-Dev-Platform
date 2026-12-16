@@ -44,7 +44,10 @@ def _idle() -> tuple[AgentStatus, str | None]:
 
 
 def _headers(settings: WorkerSettings) -> dict[str, str]:
-    return {"X-Agent-Token": settings.agent_token}
+    # The master issues a token per agent at registration (Sprint 5); until the
+    # first registration answers, the shared AGENT_TOKEN is all we have.
+    token = settings.issued_token or settings.agent_token
+    return {"X-Agent-Token": token}
 
 
 def register(client: httpx.Client, settings: WorkerSettings, a2a_url: str | None = None) -> None:
@@ -52,6 +55,9 @@ def register(client: httpx.Client, settings: WorkerSettings, a2a_url: str | None
     body = settings.to_register_payload(a2a_url).model_dump(mode="json")
     response = client.post(f"{API}/agents/register", json=body, headers=_headers(settings))
     response.raise_for_status()
+    issued = response.json().get("issued_token", "")
+    if issued:
+        settings.issued_token = issued  # the heartbeat and the A2A server use it
 
 
 def send_heartbeat(
@@ -65,7 +71,9 @@ def send_heartbeat(
     response = client.post(
         f"{API}/agents/{settings.agent_id}/heartbeat", json=body, headers=_headers(settings)
     )
-    if response.status_code == 404:
+    if response.status_code in (404, 401):
+        # 404: the master does not know us; 401: our issued token is stale (the
+        # master restarted, or the token rotated) - registering again fixes both.
         return False
     response.raise_for_status()
     return True
@@ -87,7 +95,7 @@ def run(
                 registered = True
                 logger.info("Registered %s with %s", settings.agent_id, settings.master_url)
             elif not send_heartbeat(client, settings, *status()):
-                logger.warning("The master does not know %s; registering again", settings.agent_id)
+                logger.warning("The master refused %s; registering again", settings.agent_id)
                 registered = False
                 continue
         except httpx.HTTPStatusError as exc:

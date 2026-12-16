@@ -70,7 +70,7 @@ from dataclasses import dataclass, field
 
 from dap.master import a2a_client
 from dap.master.config import get_settings
-from dap.master.core import acceptance, followup, integrator, selector
+from dap.master.core import acceptance, context, features, followup, gate, integrator, selector
 from dap.master.db import repositories, results
 from dap.shared.enums import (
     A2A_TO_TASK_STATUS,
@@ -88,6 +88,7 @@ from dap.shared.schemas import (
     DapTaskPayload,
     GeneratedFile,
     Task,
+    TaskCreate,
     TaskResult,
     first_data,
 )
@@ -191,6 +192,21 @@ def cancel(project_id: str) -> bool:
     return True
 
 
+def reset_task(project_id: str, task_id: str) -> Task:
+    """Put one finished task back in the queue, so the next run sends only it.
+
+    The other tasks keep their status: run_project sends every task that is not
+    completed, so on a finished project this reruns just the chosen step, with
+    the files of the tasks it depends on.
+    """
+    task = repositories.get_task(task_id)
+    if task is None or task.project_id != project_id:
+        raise ValueError("Task not found")
+    if task.status not in (TaskStatus.COMPLETED, TaskStatus.FAILED):
+        raise ValueError("Only a finished task can run again")
+    return repositories.set_task_status(task_id, TaskStatus.FAILED)
+
+
 def start_run(project_id: str) -> bool:
     """Start run_project in a background thread; False when it already runs."""
     with _running_lock:
@@ -226,6 +242,8 @@ class _Run:
     project_id: str
     run_id: str
     requirement_text: str
+    features: list[str]
+    records: list[str]
     token: str
     client: object
     timeout: float
@@ -233,43 +251,15 @@ class _Run:
     sent: dict[str, _Sent] = field(default_factory=dict)
     files: dict[str, list[GeneratedFile]] = field(default_factory=dict)
     status: dict[str, TaskStatus] = field(default_factory=dict)
+    # One task at a time per file: path -> task id (no two agents edit one file).
+    locks: dict[str, str] = field(default_factory=dict)
 
 
-def run_project(project_id: str, *, client=a2a_client, poll_interval: float | None = None,
-                task_timeout: float | None = None) -> ProjectStatus:
-    """Send, follow and collect every task of the project; return the final status."""
-    settings = get_settings()
-    project = repositories.get_project(project_id)
-    if project is None:
-        raise ValueError(f"Project {project_id!r} does not exist")
-    poll = settings.a2a_poll_interval_sec if poll_interval is None else poll_interval
-    tasks = repositories.list_tasks(project_id)
-    if settings.run_mode == "parallel":
-        tasks = _relax_for_parallel(tasks)
-    run = _Run(
-        project_id=project_id, run_id=str(uuid.uuid4()),
-        requirement_text=project.requirement_text, token=settings.agent_token, client=client,
-        timeout=settings.task_timeout_sec if task_timeout is None else task_timeout,
-        # in_progress here means a run that stopped half way, failed one that failed in an
-        # earlier run: send those tasks again.
-        waiting={t.id: t for t in tasks if t.status in (TaskStatus.PENDING, TaskStatus.ASSIGNED,
-                                                       TaskStatus.IN_PROGRESS, TaskStatus.FAILED)},
-        status={t.id: t.status for t in tasks},
-    )
-    for task_id, task in run.waiting.items():
-        run.status[task_id] = TaskStatus.ASSIGNED if task.assigned_agent_id else TaskStatus.PENDING
-    # Tasks completed in an earlier run still give their files to the tasks that need them.
-    for result in results.list_project_results(project_id):
-        if result.success and run.status.get(result.task_id) == TaskStatus.COMPLETED:
-            run.files[result.task_id] = result.files
-    repositories.set_project_status(project_id, ProjectStatus.IN_PROGRESS)
-    integrator.prepare(project_id)
-    repositories.mark_stale_agents_offline(settings.heartbeat_timeout_sec)
-    logger.info("Run %s of project %s: %d tasks", run.run_id, project_id, len(run.waiting))
-
+def _drive(run: _Run, poll: float) -> None:
+    """Send and follow the tasks until nothing waits and nothing runs."""
     while run.waiting or run.sent:
         with _running_lock:
-            stop = project_id in _cancelled
+            stop = run.project_id in _cancelled
         if stop:
             for task_id, sent in list(run.sent.items()):
                 try:  # A2A CancelTask: stop the model on the worker, best effort
@@ -294,13 +284,89 @@ def run_project(project_id: str, *, client=a2a_client, poll_interval: float | No
         if run.waiting or run.sent:
             time.sleep(poll)
 
-    repositories.set_project_status(project_id, ProjectStatus.INTEGRATING)
-    done = bool(run.status) and all(s == TaskStatus.COMPLETED for s in run.status.values())
-    if done:
-        report = acceptance.check(project_id, acceptance.expected_records(tasks))
+
+def _auto_revision(run: _Run, report: dict) -> Task | None:
+    """One revision card with the failed checks of the acceptance report."""
+    problems = [f"{check['record'] or 'application'} {check['step']}: {check['detail']}"
+                for check in report.get("checks", []) if check["result"] == "fail"][:15]
+    if not problems:
+        return None
+    instruction = ("The application is built but the master's acceptance check fails. "
+                   "Repair the application and keep every part that works. Problems: "
+                   + " | ".join(problems))[:2000]
+    finished = [task.id for task in repositories.list_tasks(run.project_id)
+                if task.status == TaskStatus.COMPLETED]
+    results.record_event("auto_revision", instruction, project_id=run.project_id)
+    return repositories.create_tasks(run.project_id, [TaskCreate(
+        id=str(uuid.uuid4()), title="Automatic repair: the acceptance check",
+        description=f"Follow-up request from the acceptance check: {instruction}",
+        type=TaskType.REVISION, depends_on=finished,
+        target_files=followup.revision_files(run.project_id))])[0]
+
+
+def run_project(project_id: str, *, client=a2a_client, poll_interval: float | None = None,
+                task_timeout: float | None = None) -> ProjectStatus:
+    """Send, follow and collect every task of the project; return the final status."""
+    settings = get_settings()
+    project = repositories.get_project(project_id)
+    if project is None:
+        raise ValueError(f"Project {project_id!r} does not exist")
+    poll = settings.a2a_poll_interval_sec if poll_interval is None else poll_interval
+    tasks = repositories.list_tasks(project_id)
+    if settings.run_mode == "parallel":
+        tasks = _relax_for_parallel(tasks)
+    run = _Run(
+        project_id=project_id, run_id=str(uuid.uuid4()),
+        requirement_text=project.requirement_text, features=project.features,
+        records=[str(record["name"]) for record in (project.reflection or {}).get("records", [])
+                 if isinstance(record, dict) and record.get("name")],
+        token=settings.agent_token, client=client,
+        timeout=settings.task_timeout_sec if task_timeout is None else task_timeout,
+        # in_progress here means a run that stopped half way, failed one that failed in an
+        # earlier run: send those tasks again.
+        waiting={t.id: t for t in tasks if t.status in (TaskStatus.PENDING, TaskStatus.ASSIGNED,
+                                                       TaskStatus.IN_PROGRESS, TaskStatus.FAILED)},
+        status={t.id: t.status for t in tasks},
+    )
+    for task_id, task in run.waiting.items():
+        run.status[task_id] = TaskStatus.ASSIGNED if task.assigned_agent_id else TaskStatus.PENDING
+    # Tasks completed in an earlier run still give their files to the tasks that need them.
+    for result in results.list_project_results(project_id):
+        if result.success and run.status.get(result.task_id) == TaskStatus.COMPLETED:
+            run.files[result.task_id] = result.files
+    repositories.set_project_status(project_id, ProjectStatus.IN_PROGRESS)
+    integrator.prepare(project_id)
+    features.install(project_id)  # the ready pack files, before the first task
+    repositories.mark_stale_agents_offline(settings.heartbeat_timeout_sec)
+    logger.info("Run %s of project %s: %d tasks", run.run_id, project_id, len(run.waiting))
+
+    _drive(run, poll)
+    accepted = False
+    auto_repaired = False
+    while True:
+        repositories.set_project_status(project_id, ProjectStatus.INTEGRATING)
+        all_done = bool(run.status) and all(
+            state == TaskStatus.COMPLETED for state in run.status.values())
+        if not all_done:
+            break  # a task failed: the project fails; the escalation is the human's next step
+        report = acceptance.check(project_id,
+                                  acceptance.expected_records(tasks) or run.records)
         results.record_event("acceptance", report["summary"], project_id=project_id)
-        done = report["started"]
-    final = ProjectStatus.COMPLETED if done else ProjectStatus.FAILED
+        if report["started"] and report["failed"] == 0:
+            accepted = True
+            break
+        if auto_repaired:
+            break  # one automatic repair per run: no endless loop
+        auto_repaired = True
+        revision = _auto_revision(run, report)
+        if revision is None:
+            break
+        repositories.set_project_status(project_id, ProjectStatus.IN_PROGRESS)
+        run.waiting[revision.id] = revision
+        run.status[revision.id] = TaskStatus.PENDING
+        tasks = repositories.list_tasks(project_id)
+        _drive(run, poll)
+    final = ProjectStatus.COMPLETED if accepted else ProjectStatus.FAILED
     repositories.set_project_status(project_id, final)
     logger.info("Run %s of project %s finished: %s", run.run_id, project_id, final.value)
     return final
@@ -326,6 +392,25 @@ def _relax_for_parallel(tasks: list[Task]) -> list[Task]:
     return relaxed
 
 
+def _targets(task: Task) -> list[str]:
+    """The files a task writes: its card's list, or the fixed file of its type."""
+    return task.target_files or integrator.TEMPLATE_FILES.get(task.type, [])
+
+
+def _files_free(run: _Run, task: Task) -> bool:
+    return all(path not in run.locks for path in _targets(task))
+
+
+def _lock_files(run: _Run, task: Task) -> None:
+    for path in _targets(task):
+        run.locks[path] = task.id
+
+
+def _unlock_files(run: _Run, task: Task) -> None:
+    for path in [path for path, owner in run.locks.items() if owner == task.id]:
+        del run.locks[path]
+
+
 def _send_ready_tasks(run: _Run) -> None:
     for task_id, task in list(run.waiting.items()):
         deps = [run.status.get(dep) for dep in task.depends_on]
@@ -333,6 +418,8 @@ def _send_ready_tasks(run: _Run) -> None:
             del run.waiting[task_id]
             _fail(run, task, task.assigned_agent_id, "dependency failed")
         elif all(s == TaskStatus.COMPLETED for s in deps):
+            if not _files_free(run, task):
+                continue  # another task edits one of its files: wait for it
             del run.waiting[task_id]
             _send(run, task)
 
@@ -351,6 +438,23 @@ def _dependency_files(run: _Run, task: Task) -> list[GeneratedFile]:
     for dep in reversed(seen):  # earlier tasks first; a later file of one path wins
         for file in run.files.get(dep, []):
             files[file.path] = file
+    # The ready files of the feature packs are part of the project too: the worker
+    # must see them to import them (auth.py and friends), but only the ones of the
+    # folders it works on (a database card does not need the page's scripts).
+    wanted = {path.split("/")[0] for path in _targets(task)}
+    if task.type == TaskType.TESTING:
+        wanted = {"backend"}
+    elif task.type == TaskType.FRONTEND:
+        # The page calls the API, including the ready routers (auth): it needs both.
+        wanted = {"backend", "frontend"}
+    for file in features.pack_files(run.features):
+        if file.path.split("/")[0] in wanted:
+            files.setdefault(file.path, file)
+    # The tests call the API; the page is not what they check, and it is the biggest
+    # file, so the testing task gets the backend files only (a shorter prompt).
+    if task.type == TaskType.TESTING:
+        for path in [p for p in files if p.startswith("frontend/")]:
+            del files[path]
     return list(files.values())
 
 
@@ -371,15 +475,23 @@ def _send(run: _Run, task: Task) -> None:
         task = repositories.assign_task(task.id, agent.agent_id, f"reassigned at run: {reason}")
         logger.info("Task %s reassigned to %s", task.title, agent.agent_id)
 
+    previous_errors = list(task.lessons or [])
+    previous_errors += [r.error for r in results.list_task_results(task.id)
+                        if not r.success and r.error]
+    previous_errors = list(dict.fromkeys(previous_errors))[-3:]
     payload = DapTaskPayload(
         task_id=task.id, project_id=run.project_id, type=task.type, title=task.title,
         description=task.description, requirement_text=run.requirement_text,
         # A revision task rewrites the application files that exist right now (Sprint 4);
-        # a normal task fills the fixed file of its type (contract section 12).
-        target_files=followup.revision_files(run.project_id)
-        if task.type == TaskType.REVISION else integrator.TEMPLATE_FILES.get(task.type, []),
+        # a card names its own files; an older task falls back to its type's file.
+        target_files=(task.target_files or followup.revision_files(run.project_id))
+        if task.type == TaskType.REVISION else _targets(task),
+        stage=task.stage,
         dependency_files=_dependency_files(run, task),
+        repo_map=context.repo_map(run.project_id),
+        previous_errors=previous_errors,
     )
+    _lock_files(run, task)
     repositories.increment_attempt(task.id)
     try:
         remote = run.client.send_task(agent.a2a_url, payload, run.token)
@@ -430,13 +542,21 @@ def _error_text(remote: A2ATask) -> str:
 
 
 def _complete(run: _Run, task: Task, sent: _Sent, remote: A2ATask) -> None:
+    _unlock_files(run, task)
     data = first_data(remote.artifacts[0].parts) if remote.artifacts else None
     try:
         output = DapTaskOutput.model_validate(data)
+        report = gate.check(run.project_id, output.files)
+        if not report["ok"]:
+            problems = "; ".join(f"{item['name']}: {item['detail']}"
+                                 for item in report["checks"] if not item["ok"])
+            _fail(run, task, sent.agent.agent_id, f"gate: {problems}", sent, gate=report)
+            return
         result = TaskResult(
             task_id=task.id, agent_id=sent.agent.agent_id, success=True, summary=output.summary,
             files=output.files, duration_ms=max(output.duration_ms, 0),
-            tokens_used=max(output.prompt_tokens + output.completion_tokens, 0),
+            tokens_used=max(output.completion_tokens, 0),
+            gate=report,
         )
         integrator.commit_task(run.project_id, task, sent.agent.agent_id, output.files,
                                agent=sent.agent)
@@ -444,13 +564,31 @@ def _complete(run: _Run, task: Task, sent: _Sent, remote: A2ATask) -> None:
     except Exception as exc:  # bad output, unsafe path, disk problem
         _fail(run, task, sent.agent.agent_id, f"result could not be stored: {exc}", sent)
         return
+    repositories.set_task_failure_kind(task.id, None)
     run.files[task.id] = output.files
     run.status[task.id] = TaskStatus.COMPLETED
     logger.info("Completed %s by %s", task.title, sent.agent.agent_id)
 
 
+def _failure_kind(error: str, sent: _Sent | None) -> str:
+    """One short word for the reason, stored on the task and shown in the UI."""
+    if error == CANCELLED:
+        return "cancelled"
+    if error.startswith("dependency"):
+        return "dependency"
+    if error.startswith("no online agent"):
+        return "no_agent"
+    if error.startswith("gate:"):
+        return "gate"
+    if error.startswith("result could not be stored"):
+        return "output"
+    if sent is not None or error.startswith(("could not send", "timeout", "worker unreachable")):
+        return "worker"
+    return "output"
+
+
 def _fail(run: _Run, task: Task, agent_id: str | None, error: str,
-          sent: _Sent | None = None) -> None:
+          sent: _Sent | None = None, gate: dict | None = None) -> None:
     """Mark the task failed; the reason is stored as a failed result when final.
 
     A worker-level failure is retried in the run on a different agent (Sprint 4),
@@ -458,8 +596,13 @@ def _fail(run: _Run, task: Task, agent_id: str | None, error: str,
     goes back into the waiting queue with the new agent, the stored failure is
     only an event (the final result of this run is stored when the last try also
     fails), and the tasks that depend on it wait (their dependency is not finally
-    failed yet).
+    failed yet). A final failure records its kind and a lesson, and the ladder's
+    next step is an escalation to a revision task.
     """
+    _unlock_files(run, task)
+    kind = _failure_kind(error, sent)
+    repositories.set_task_failure_kind(task.id, kind)
+    repositories.add_task_lesson(task.id, error)
     run.status[task.id] = TaskStatus.FAILED
     if _retry_on_other_agent(run, task, agent_id, error, sent):
         repositories.set_task_status(task.id, TaskStatus.FAILED)
@@ -474,10 +617,14 @@ def _fail(run: _Run, task: Task, agent_id: str | None, error: str,
         results.store_task_result(TaskResult(
             task_id=task.id, agent_id=agent_id, success=False, summary=task.title,
             error=error, duration_ms=elapsed, tokens_used=0,
+            failure_kind=kind, gate=gate,
         ), run_id=run.run_id)  # also sets the task to failed
     else:
         repositories.set_task_status(task.id, TaskStatus.FAILED)
         results.record_event("task_failed", error, task_id=task.id)
+    results.record_event("task_escalated",
+                         f"{kind}: no more attempts; ask for a revision to repair it",
+                         task_id=task.id)
     logger.warning("Task %s failed: %s", task.title, error)
 
 
@@ -491,14 +638,19 @@ def _retry_on_other_agent(run: _Run, task: Task, agent_id: str | None,
     """
     with _running_lock:
         cancelled = run.project_id in _cancelled
-    worker_failure = sent is not None or error.startswith("could not send")
+    # The same worker-level failures that _failure_kind knows: a worker that
+    # became unreachable mid-task (sent is None then) is retried too.
+    worker_failure = sent is not None or error.startswith(
+        ("could not send", "timeout", "worker unreachable"))
     if cancelled or error == CANCELLED or not worker_failure \
             or task.attempt >= MAX_TASK_ATTEMPTS:
         return False
     repositories.mark_stale_agents_offline(get_settings().heartbeat_timeout_sec)
     candidates = [a for a in repositories.list_agents()
                   if _usable(a) and a.agent_id != agent_id]
-    choice = selector.select_agent(task, candidates)
+    # The strongest model left, whatever its queue: a card a small model could not
+    # finish should not go to another small one (okan_fix, 9 December).
+    choice = selector.strongest_other(task, candidates)
     if choice is None:
         return False
     new_agent, reason = choice

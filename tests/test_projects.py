@@ -61,21 +61,24 @@ def test_new_project_has_no_tasks():
     assert client.get(f"/api/v1/projects/{project['id']}/tasks").json() == []
 
 
-def test_decompose_stores_four_tasks_with_dependencies():
+def test_decompose_stores_cards_with_dependencies():
     project = _create()
     response = client.post(f"/api/v1/projects/{project['id']}/decompose")
     assert response.status_code == 200
     tasks = [Task.model_validate(t) for t in response.json()]
-    assert len(tasks) == 4
+    assert len(tasks) == 7
     assert {t.type for t in tasks} == set(SPRINT1_TASK_TYPES)
     ids = {t.id for t in tasks}
     assert all(set(t.depends_on) <= ids for t in tasks)
     assert any(t.depends_on for t in tasks)
     assert all(t.project_id == project["id"] and t.status == "pending" for t in tasks)
+    assert all(t.target_files for t in tasks)
 
     stored = client.get(f"/api/v1/projects/{project['id']}/tasks").json()
     assert {t["id"] for t in stored} == ids
-    assert client.get(f"/api/v1/projects/{project['id']}").json()["status"] == "in_progress"
+    detail = client.get(f"/api/v1/projects/{project['id']}").json()
+    assert detail["status"] == "in_progress"
+    assert detail["reflection"] is not None  # the brief of the reflection round
 
 
 def test_decompose_twice_returns_existing_tasks():
@@ -83,14 +86,14 @@ def test_decompose_twice_returns_existing_tasks():
     first = client.post(f"/api/v1/projects/{project['id']}/decompose").json()
     second = client.post(f"/api/v1/projects/{project['id']}/decompose").json()
     assert {t["id"] for t in second} == {t["id"] for t in first}
-    assert len(client.get(f"/api/v1/projects/{project['id']}/tasks").json()) == 4
+    assert len(client.get(f"/api/v1/projects/{project['id']}/tasks").json()) == 7
 
 
 def test_unreachable_model_fails_project_with_502(monkeypatch):
-    def down(requirement_text, style="modern"):
+    def down(requirement_text, style="modern", features=None):
         raise RuntimeError("LLM did not answer")
 
-    monkeypatch.setattr(projects.decomposer, "decompose", down)
+    monkeypatch.setattr(projects.decomposer, "decompose_with_brief", down)
     project = _create()
     response = client.post(f"/api/v1/projects/{project['id']}/decompose")
     assert response.status_code == 502
@@ -142,7 +145,7 @@ def test_assign_fills_agent_and_reason(monkeypatch):
     response = client.post(f"/api/v1/projects/{project['id']}/assign")
     assert response.status_code == 200
     tasks = [Task.model_validate(t) for t in response.json()]
-    assert len(tasks) == 4
+    assert len(tasks) == 7
     for task in tasks:
         assert task.status == "assigned"
         assert task.assigned_agent_id in {"assign-a", "assign-b"}
@@ -186,3 +189,78 @@ def test_assign_skips_agents_without_a_recent_heartbeat(monkeypatch):
     tasks = client.post(f"/api/v1/projects/{pid}/assign").json()
     assert all(t["assigned_agent_id"] is None and t["status"] == "pending" for t in tasks)
     assert repositories.get_agent("stale-a").status == "offline"
+
+
+# ------------------------------------------- metrics, map and the escalation ladder
+
+
+def test_metrics_and_map_of_a_project():
+    project = _create()
+    client.post(f"/api/v1/projects/{project['id']}/decompose")
+    metrics = client.get(f"/api/v1/projects/{project['id']}/metrics").json()
+    assert metrics["totals"]["tasks"] == 7
+    assert len(metrics["tasks"]) == 7
+    assert all(row["attempt"] == 0 and row["tokens_used"] == 0 for row in metrics["tasks"])
+    assert client.get(f"/api/v1/projects/{project['id']}/map").json() == {"map": ""}
+
+
+def test_escalate_creates_a_revision_task_from_the_failed_steps(monkeypatch):
+    from dap.master.db import repositories
+    from dap.shared.enums import TaskStatus
+
+    project = _create()
+    client.post(f"/api/v1/projects/{project['id']}/decompose")
+    tasks = client.get(f"/api/v1/projects/{project['id']}/tasks").json()
+    repositories.set_task_status(tasks[0]["id"], TaskStatus.FAILED)
+    started = []
+    monkeypatch.setattr(projects.orchestrator, "start_run",
+                        lambda pid: started.append(pid) or True)
+    response = client.post(f"/api/v1/projects/{project['id']}/escalate")
+    assert response.status_code == 202
+    assert started == [project["id"]]
+    after = client.get(f"/api/v1/projects/{project['id']}/tasks").json()
+    revision = [task for task in after if task["type"] == "revision"]
+    assert len(revision) == 1
+    assert tasks[0]["title"] in revision[0]["description"]
+
+
+def test_escalate_without_a_failed_step_is_refused():
+    project = _create()
+    client.post(f"/api/v1/projects/{project['id']}/decompose")
+    response = client.post(f"/api/v1/projects/{project['id']}/escalate")
+    assert response.status_code == 409
+
+
+# ------------------------------------------------------- feature packs
+
+
+def test_creating_a_project_with_features_stores_them():
+    response = client.post("/api/v1/projects", json={**BODY, "features": ["auth", "csv_export"]})
+    assert response.status_code == 201
+    assert response.json()["features"] == ["auth", "csv_export"]
+    stored = client.get(f"/api/v1/projects/{response.json()['id']}").json()
+    assert stored["features"] == ["auth", "csv_export"]
+
+
+def test_unknown_or_unbacked_feature_is_refused():
+    assert client.post("/api/v1/projects", json={**BODY, "features": ["nope"]}).status_code == 400
+    assert client.post("/api/v1/projects", json={**BODY, "features": ["roles"]}).status_code == 400
+
+
+def test_the_features_endpoint_lists_the_packs():
+    response = client.get("/api/v1/projects/features")
+    assert response.status_code == 200
+    assert any(pack["id"] == "auth" for pack in response.json())
+
+
+def test_the_feature_files_are_installed_once(tmp_path, monkeypatch):
+    from dap.master.core import features, integrator
+
+    monkeypatch.setattr(integrator, "WORKSPACE_ROOT", tmp_path / "workspace")
+    project = client.post("/api/v1/projects", json={**BODY, "features": ["auth"]}).json()
+    assert "backend/auth.py" in features.install(project["id"])
+    folder = integrator.project_dir(project["id"])
+    path = folder / "backend" / "auth.py"
+    path.write_text("changed", encoding="utf-8")
+    assert features.install(project["id"]) == []  # never overwrites
+    assert path.read_text(encoding="utf-8") == "changed"

@@ -50,8 +50,12 @@ def create_app(settings: WorkerSettings, executor: Executor, public_url: str) ->
     app = FastAPI(title=f"DAP worker {settings.agent_id}", version=__version__)
 
     def require_token(x_agent_token: str | None = Header(default=None)) -> None:
-        if x_agent_token is None or not secrets.compare_digest(
-            x_agent_token.encode(), settings.agent_token.encode()
+        accepted = [settings.agent_token]
+        if settings.issued_token:  # the master sends this agent's own token (Sprint 5)
+            accepted.append(settings.issued_token)
+        if x_agent_token is None or not any(
+            secrets.compare_digest(x_agent_token.encode(), expected.encode())
+            for expected in accepted
         ):
             raise HTTPException(status_code=401, detail="Missing or wrong X-Agent-Token")
 
@@ -83,7 +87,7 @@ def create_app(settings: WorkerSettings, executor: Executor, public_url: str) ->
     def get_progress(task_id: str) -> JSONResponse:
         """The model's writing progress of a running task (Sprint 4, streaming)."""
         progress = executor_module.live_progress(task_id)
-        return JSONResponse({"task_id": task_id, "state": "generating", **progress})
+        return JSONResponse({"taskId": task_id, "state": "generating", **progress})
 
     @app.post("/tasks/{task_id}:cancel", dependencies=[Depends(require_token)])
     def cancel_task(task_id: str) -> JSONResponse:

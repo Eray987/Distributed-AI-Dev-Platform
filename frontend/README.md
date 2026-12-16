@@ -45,7 +45,9 @@ Sprint 3: every page uses the real API; the UI is served by the master at `/`.
 status and the agent with its model, and the Agents page shows a working agent as busy.
 The project page lists every result (summary or error, time, tokens) and the generated
 files with a viewer; the Agents page shows each A2A address and whether the master
-reaches it (checked every 10 s).
+reaches it (checked every 10 s). The Agents page also has a Cards/Office toggle: the
+office is an illustrated floor where idle workers play ping-pong, shoot billiards or
+sip coffee, and offline models sleep in the dormitory.
 
 Plain design with a light and a dark theme (no new package; Tailwind and CSS only).
 The colours are named tokens in `src/index.css` (page, card, ink, muted, accent, ok,

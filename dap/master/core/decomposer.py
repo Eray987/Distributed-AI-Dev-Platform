@@ -18,6 +18,10 @@ Rules (Sprint 3, contract section 12):
   The model writes the titles and descriptions for the requirement.
 - The model also lists the records of the requirement ("records", optional);
   every description then ends with that list, so each task builds all records.
+- Every card also ends with the build contract of the brief (plan.contract_text:
+  records with their fields, the special endpoints with their answer shapes and
+  the error format), so all agents build the same application with the same
+  names and shapes; the executor checks the database and backend against it.
 - A broken answer is retried once; after that a fixed template with one task
   per type is returned.
 - When the model cannot be reached, chat() raises RuntimeError. It is not
@@ -29,6 +33,8 @@ import logging
 import re
 import uuid
 
+from dap.master.core import features as feature_packs
+from dap.master.core import plan
 from dap.shared.enums import SPRINT1_TASK_TYPES, TaskType
 from dap.shared.llm_client import chat
 from dap.shared.schemas import TaskCreate
@@ -37,7 +43,7 @@ logger = logging.getLogger(__name__)
 
 ATTEMPTS = 2  # first answer + one retry
 
-# Fixed order and dependencies of the four Sprint 3 tasks (contract section 12).
+# Fixed order and dependencies of the four area descriptions (contract section 12).
 ORDER = [TaskType.DATABASE, TaskType.BACKEND, TaskType.FRONTEND, TaskType.TESTING]
 DEPENDS_ON: dict[TaskType, list[TaskType]] = {
     TaskType.DATABASE: [],
@@ -53,9 +59,10 @@ Break the user's software requirement into small, concrete development tasks.
 
 Rules:
 - First list in "records" every kind of record of the requirement, as plural
-  snake_case table names (for example "customers", "orders").
-- Produce exactly four tasks, one of each type: {_TYPE_NAMES}.
-- The four tasks build one small web application from a fixed template:
+  snake_case table names (for example "customers", "orders"), each after the
+  records it links to (customers before orders): the tables are created in this order.
+- Produce exactly one area description of each type: {_TYPE_NAMES}.
+- The four areas build one small web application from a fixed template:
   database = SQLite tables and functions, backend = FastAPI routes under /api,
   frontend = one HTML page with JavaScript, testing = pytest tests of the API.
 - Every task covers ALL records: never give one record to one task and another
@@ -177,20 +184,77 @@ def _to_task_creates(data: object, style: str = "modern") -> list[TaskCreate]:
     return tasks
 
 
-def decompose(requirement_text: str, style: str = "modern") -> list[TaskCreate]:
-    """Break a requirement into four tasks: database, backend, frontend, testing.
+def _merge_records(brief: dict, data: object) -> dict:
+    """The brief with the records of the tasks answer when the reflection gave none."""
+    if brief.get("records") or not isinstance(data, dict):
+        return brief
+    records = [{"name": str(name).strip(), "fields": []}
+               for name in data.get("records") or [] if str(name).strip()]
+    return {**brief, "records": records}
+
+
+# Which card area reads which section of a feature pack's instructions.
+AREA: dict[TaskType, str] = {
+    TaskType.DATABASE: "database",
+    TaskType.BACKEND: "backend",
+    TaskType.FRONTEND: "frontend",
+    TaskType.TESTING: "testing",
+}
+
+
+def _with_features(cards: list[TaskCreate], chosen: list[str]) -> list[TaskCreate]:
+    """Every card with the integration text of its area, when feature packs are chosen.
+
+    Only the last card of each file gets the text: it starts from the file the
+    earlier cards wrote, so the integration lines are added exactly once.
+    """
+    if not chosen:
+        return cards
+    last_of_type: dict[TaskType, str] = {}
+    for card in cards:
+        last_of_type[card.type] = card.id
+    out = []
+    for card in cards:
+        text = ""
+        if last_of_type[card.type] == card.id:
+            text = feature_packs.instructions(chosen, AREA.get(card.type, ""))
+        out.append(card.model_copy(update={
+            "description": card.description + (f"\n\n{text}" if text else "")}))
+    return out
+
+
+def _with_contract(cards: list[TaskCreate], brief: dict) -> list[TaskCreate]:
+    """Every card with the build contract of the brief appended to its description."""
+    text = plan.contract_text(brief)
+    if not text:
+        return cards
+    return [card.model_copy(update={"description": card.description + "\n" + text})
+            for card in cards]
+
+
+def decompose_with_brief(requirement_text: str, style: str = "modern",
+                         features: list[str] | None = None) -> tuple[dict, list[TaskCreate]]:
+    """Plan a requirement: the reflection brief and the file-scoped cards.
 
     style names the visual style of the application (a style.css theme); it rides
-    on the frontend task's description.
+    on the frontend area description. features are the chosen pack names.
     """
+    chosen = list(features or [])
+    brief = plan.reflect(requirement_text)  # RuntimeError when the model is down
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": f"Requirement:\n{requirement_text.strip()}"},
+        {"role": "user", "content": (
+            f"Requirement:\n{requirement_text.strip()}"
+            + (f"\n\nBrief of the requirement (use its names):\n{plan.brief_text(brief)}"
+               if plan.brief_text(brief) else ""))},
     ]
     for attempt in range(1, ATTEMPTS + 1):
         answer = chat(messages, json_mode=True)  # RuntimeError when the model is down
         try:
-            return _to_task_creates(_extract_json(answer.text), style)
+            data = _extract_json(answer.text)
+            full_brief = _merge_records(brief, data)
+            return full_brief, _with_contract(_with_features(
+                plan.expand(_to_task_creates(data, style), full_brief), chosen), full_brief)
         except (ValueError, json.JSONDecodeError) as exc:
             logger.warning("Decomposition attempt %d/%d unusable: %s", attempt, ATTEMPTS, exc)
             messages.append({"role": "assistant", "content": answer.text})
@@ -199,5 +263,12 @@ def decompose(requirement_text: str, style: str = "modern") -> list[TaskCreate]:
                 "content": f"Your answer was invalid ({exc}). "
                            "Answer again with JSON only, following the shape exactly.",
             })
-    logger.warning("Using the fixed fallback template (%d tasks)", len(FALLBACK_TASKS))
-    return _to_task_creates({"tasks": FALLBACK_TASKS}, style)
+    logger.warning("Using the fixed fallback template (%d areas)", len(FALLBACK_TASKS))
+    return brief, _with_contract(_with_features(
+        plan.expand(_to_task_creates({"tasks": FALLBACK_TASKS}, style), brief), chosen), brief)
+
+
+def decompose(requirement_text: str, style: str = "modern",
+              features: list[str] | None = None) -> list[TaskCreate]:
+    """The cards of a requirement (see decompose_with_brief)."""
+    return decompose_with_brief(requirement_text, style, features)[1]

@@ -124,3 +124,30 @@ def test_a_registration_without_address_keeps_the_workers_address():
     client.post("/api/v1/agents/register", headers=headers, json=body)  # no a2a_url
     agents = {a["agent_id"]: a for a in client.get("/api/v1/agents").json()}
     assert agents["keep-addr"]["a2a_url"] == "http://w:9000"
+
+
+def test_register_issues_a_private_token_per_agent():
+    """Sprint 5: one leaked token must not open every worker - every registration
+    mints a token that only answers for its own agent_id."""
+    first = client.post("/api/v1/agents/register", json=REGISTER, headers=_auth())
+    token_a = first.json()["issued_token"]
+    other = dict(REGISTER, agent_id="reg-agent-2", name="Other PC")
+    token_b = client.post("/api/v1/agents/register", json=other, headers=_auth()).json()["issued_token"]
+    assert token_a and token_b and token_a != token_b
+    # the agent list never hands the tokens out
+    listed = client.get("/api/v1/agents").json()
+    assert all(a["issued_token"] == "" for a in listed)
+    # the agent's own token works for its heartbeat, another agent's does not
+    own = client.post("/api/v1/agents/reg-agent/heartbeat",
+                      json={"status": "idle"}, headers={"X-Agent-Token": token_a})
+    assert own.status_code == 200
+    foreign = client.post("/api/v1/agents/reg-agent-2/heartbeat",
+                          json={"status": "idle"}, headers={"X-Agent-Token": token_a})
+    assert foreign.status_code == 401
+    # registering again rotates the token: the old one stops working
+    token_c = client.post("/api/v1/agents/register", json=REGISTER, headers=_auth()).json()["issued_token"]
+    assert token_c != token_a
+    assert client.post("/api/v1/agents/reg-agent/heartbeat",
+                       json={"status": "idle"}, headers={"X-Agent-Token": token_a}).status_code == 401
+    assert client.post("/api/v1/agents/reg-agent/heartbeat",
+                       json={"status": "idle"}, headers={"X-Agent-Token": token_c}).status_code == 200

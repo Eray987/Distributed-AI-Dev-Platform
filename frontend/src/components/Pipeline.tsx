@@ -8,8 +8,8 @@ import Badge from "./Badge";
 import { TYPE_COLOR, TYPE_HINT } from "./TypeBadge";
 import { Bar } from "./ui";
 
-// The steps of a project in order: the four tasks (database -> backend -> frontend ->
-// testing), each written by one agent, then the master's check of the finished app.
+// The steps of a project in order: the file-scoped cards (database -> backend ->
+// frontend -> testing), each written by one agent, then the master's check of the app.
 export default function Pipeline({
   tasks,
   results,
@@ -17,6 +17,9 @@ export default function Pipeline({
   acceptance,
   projectStatus,
   live,
+  canRerun,
+  rerunningTask,
+  onRerun,
 }: {
   tasks: Task[];
   results: Map<string, TaskResult>;
@@ -24,6 +27,9 @@ export default function Pipeline({
   acceptance: AcceptanceReport | null;
   projectStatus: string;
   live: LiveProgress[];
+  canRerun?: boolean;
+  rerunningTask?: string | null;
+  onRerun?: (task: Task) => void;
 }) {
   return (
     <ol className="grid gap-3 md:grid-cols-2 xl:grid-cols-5">
@@ -35,6 +41,9 @@ export default function Pipeline({
           result={results.get(task.id)}
           agents={agents}
           liveEntry={live.find((entry) => entry.task_id === task.id)}
+          canRerun={Boolean(canRerun) && (task.status === "completed" || task.status === "failed")}
+          rerunning={rerunningTask === task.id}
+          onRerun={onRerun}
         />
       ))}
       <CheckStep number={tasks.length + 1} report={acceptance} projectStatus={projectStatus} />
@@ -57,12 +66,15 @@ function scoreText(reason: string): string {
   return score ? `Chosen with score ${Math.round(Number(score[1]))} · hover for why` : reason;
 }
 
-function TaskStep({ number, task, result, agents, liveEntry }: {
+function TaskStep({ number, task, result, agents, liveEntry, canRerun, rerunning, onRerun }: {
   number: number;
   task: Task;
   result?: TaskResult;
   agents: Agent[];
   liveEntry?: LiveProgress;
+  canRerun?: boolean;
+  rerunning?: boolean;
+  onRerun?: (task: Task) => void;
 }) {
   const agent = agents.find((a) => a.agent_id === (result?.agent_id ?? task.assigned_agent_id));
   const color = TYPE_COLOR[task.type] ?? "var(--muted)";
@@ -85,12 +97,25 @@ function TaskStep({ number, task, result, agents, liveEntry }: {
       <dl className="space-y-1 border-t border-line pt-3">
         <Row label="Agent">{agent?.name ?? task.assigned_agent_id ?? "not chosen"}</Row>
         <Row label="Model" title={agent?.model}>{agent?.model ?? "-"}</Row>
+        <Row label="Files" title={task.target_files.join(", ")}>{task.target_files.join(", ") || "-"}</Row>
         <Row label="Time">{result ? duration(result.duration_ms) : "-"}</Row>
-        <Row label="Tokens">
+        <Row label="Tokens" title="Completion tokens the model wrote; the speed is completion tokens per second of generation">
           {result ? `${tokens(result.tokens_used)}${seconds > 0 ? ` · ${(result.tokens_used / seconds).toFixed(1)}/s` : ""}` : "-"}
         </Row>
         {task.attempt > 1 && <Row label="Attempt">{task.attempt}</Row>}
+        {task.failure_kind && <Row label="Failure">{task.failure_kind}</Row>}
       </dl>
+      {canRerun && (
+        <button
+          type="button"
+          disabled={rerunning}
+          onClick={() => onRerun?.(task)}
+          className="self-start rounded-md border border-line px-2 py-1 text-xs font-medium text-ink hover:bg-surface disabled:opacity-50"
+          title="Run only this step again; the other steps keep their files"
+        >
+          {rerunning ? "Starting…" : "↻ Run this step again"}
+        </button>
+      )}
       {task.assignment_reason && (
         <p className="mt-auto truncate text-xs text-muted" title={`Why this agent (the master's score): ${task.assignment_reason}`}>
           {scoreText(task.assignment_reason)}

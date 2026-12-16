@@ -72,8 +72,10 @@ def create_followup(project_id: str, instruction: str) -> Task:
     finished = repositories.list_tasks(project_id)
     if not finished:
         raise FollowupError("The project has no finished tasks")
-
     title = text if len(text) <= 60 else text[:57] + "..."
+    # The revision builds on the real tasks; a code_review task holds no files of
+    # its own, so it is not a base to build on.
+    finished = [t for t in finished if t.type != TaskType.CODE_REVIEW]
     task = repositories.create_tasks(project_id, [TaskCreate(
         id=str(uuid.uuid4()),
         title=f"Follow-up: {title}",

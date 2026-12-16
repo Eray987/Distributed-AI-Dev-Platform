@@ -20,6 +20,26 @@ A2A (section 13). The endpoints planned earlier for workers to pull tasks
 and post results are removed. The implementation comes from the team's test
 repository and is adopted per folder by its owner.
 
+Version 1.4 (Sprint 5, pending Okan's sign-off): clarifies and fixes what the
+implementation already does, plus four Sprint 5 decisions:
+
+- `code_review` tasks are now really created: the orchestrator queues one per
+  `database`/`backend`/`frontend` task, a second agent reviews the files and
+  answers plain text (`OK: ...` or `PROBLEMS:` with `- ...` lines); problems
+  send the reviewed task back with feedback. A failed review never fails the
+  task or the project; reviews hold no files and make no git commits.
+- Per-agent tokens (section 4 of the API): registration mints a token for
+  that agent alone; heartbeats and the agent's A2A server accept it, and it
+  rotates at every registration. The shared `AGENT_TOKEN` stays valid.
+- A2A wire case unified: every field that travels over A2A is camelCase,
+  including `DapTaskPayload`/`DapTaskOutput` inside data parts and the live
+  progress report (`taskId`, `generatedTokens`). The `/api/v1` views stay
+  snake_case (section 8).
+- The master keeps at most five live previews (LRU): opening a sixth stops
+  the oldest, so twenty projects cannot mean twenty uvicorn processes.
+- `DapTaskPayload.context_digest` (section 13): a one-line-per-record summary
+  of the transitive dependency files; only direct dependencies travel whole.
+
 ## 1. How to use this file with an AI assistant
 
 An AI tool that opens the repository (Antigravity, Claude Code, Cursor and
@@ -129,7 +149,8 @@ written in code. Added in Sprint 3:
 | `WORKER_PUBLIC_URL` | worker | empty | Address the master uses, e.g. `http://100.x.y.z:9000`. Empty: `tailscale ip -4`, else `http://127.0.0.1:<WORKER_PORT>` with a warning |
 | `TASK_TIMEOUT_SEC` | master | `900` | A task not finished after this is marked `failed` |
 | `A2A_POLL_INTERVAL_SEC` | master | `3` | How often the master asks a worker for task status |
-| `PREVIEW_PORT` | master | `8100` | Port where "Open the app" runs a generated application on the master PC (from Sprint 3) |
+| `RUN_MODE` | master | `sequential` | `sequential`: every task waits for the one before it. `parallel` (team decision of 23 November): tasks whose dependencies are done run together, and the testing task depends on the backend only |
+| `PREVIEW_PORT` | master | `8100` | First port where "Open the app" runs a generated application on the master PC; one application per project, the next one takes the following free port (from Sprint 4) |
 | `LLM_TIMEOUT_SEC` | both | `120` | Seconds to wait for one model answer; use 600 on worker PCs |
 | `LLM_THINK` | both | `0` | `0`: requests ask reasoning models not to think first (`chat_template_kwargs.enable_thinking=false`, read by llama.cpp's llama-server); `1`: thinking allowed |
 | `LLM_MAX_TOKENS` | both | `8192` | Most tokens of one model answer when the caller gives no limit |
@@ -151,8 +172,10 @@ ProjectStatus: created | decomposing | in_progress | integrating | completed | f
 ```
 
 Task flow: `pending` -> `assigned` (master chose an agent) -> `in_progress`
-(worker took it) -> `completed` or `failed`. A failed task returns to `pending`
-with `attempt` + 1, at most 3 attempts. From Sprint 4 a worker-level failure
+(worker took it) -> `completed` or `failed`. A failed task is tried again with
+`attempt` + 1, at most 3 attempts: from Sprint 4 inside the same run on another
+agent (below), otherwise on the next `/run` ("Run again" sends the `failed` tasks
+again, section 13). From Sprint 4 a worker-level failure
 (the model broke, bad output, timeout, unreachable worker) is retried inside
 the same run on a different agent, while the attempt count allows it and
 another agent is usable; cancelled tasks, dependency failures and "no online
@@ -178,11 +201,12 @@ Source of truth: `dap/shared/schemas.py`. General rules:
 ```text
 AgentRegister  agent_id, name, owner, role_hint, model, provider, capabilities,
                a2a_url                                            (a2a_url: Sprint 3)
-Agent          AgentRegister + status, current_task_id, registered_at, last_heartbeat_at
+Agent          AgentRegister + status, current_task_id, registered_at,
+               last_heartbeat_at, issued_token   (issued_token: Sprint 5, see below)
 Capabilities   coding, reasoning, context          (each 0-100)
 Heartbeat      status, current_task_id
-ProjectCreate  name, requirement_text
-Project        id, name, requirement_text, status, created_at, updated_at
+ProjectCreate  name, requirement_text, style                (style: Sprint 4)
+Project        id, name, requirement_text, status, style, created_at, updated_at
 TaskCreate     id, title, description, type, depends_on
 Task           id, project_id, title, description, type, status, depends_on,
                assigned_agent_id, assignment_reason, attempt, created_at, updated_at
@@ -197,10 +221,22 @@ LLMResponse    text, prompt_tokens, completion_tokens, duration_ms
 
 `a2a_url` is the address of the worker's A2A server (null for an agent without
 one). `DapTaskPayload` and `DapTaskOutput` travel inside A2A messages (section
-13); the master stores each output as a `TaskResult`.
+13, camelCase there); the master stores each output as a `TaskResult`.
+
+`issued_token` (Sprint 5): every registration mints a token for this agent
+alone; only `POST /agents/register` answers with it filled in, and it rotates
+at every registration. Heartbeats accept the shared `AGENT_TOKEN` or the
+agent's own token; the agent's A2A server accepts both, so the master talks to
+each worker with that worker's token. One leaked token no longer opens every
+computer.
 
 `depends_on` is a list of task ids. `assignment_reason` is a short text saying
 why the master chose that agent; the interface shows it.
+
+`style` (Sprint 4) is one of the five visual styles of
+`templates/webapp/frontend/style.css`: `modern` (default), `midnight`, `warm`,
+`forest`, `mono`. The master rides it on the frontend task's description
+(section 12.3); the generated page carries it as `data-theme` on the `<html>` tag.
 
 ## 8. API, database and module interfaces
 
@@ -225,11 +261,11 @@ All paths start with `/api/v1`. Endpoints called by workers need the
 | 3 | `GET /projects/{id}/files` | - | list of file paths in `workspace/<project_id>/` | frontend |
 | 3 | `GET /projects/{id}/files/{path}` | - | the file as text; 404; a path outside the project folder is refused | frontend |
 | 3 | `POST /projects/{id}/cancel` | - | 200 Project: the run stops at its next round; unfinished tasks fail with "cancelled by the user", the project fails ("Run again" continues); 409 when it is not running | frontend |
-| 3 | `POST /projects/{id}/preview` | - | 200 `{"project_id", "port"}`: the generated application runs on `PREVIEW_PORT` of the master (one at a time); 409 without a written backend, 502 when it does not start | frontend |
+| 3 | `POST /projects/{id}/preview` | - | 200 `{"project_id", "port"}`: the generated application runs on the master, one application per project on a port of its own (the first free port from `PREVIEW_PORT` upward; opening a project that is open already answers with its existing port, so its browser tab keeps its application). 409 without a written backend, 502 when it does not start | frontend |
 | 4 | `POST /projects/{id}/followup` | FollowupCreate `{instruction}` | 202 Project: one `revision` task over the finished tasks is created and run right away (section 9, follow-up requests); 404; 409 while a run is going, without a completed application, or for a too short instruction | frontend |
 | 4 | `GET /projects/{id}/export` | - | 200 zip (`application/zip`): the generated application as one archive (app files, helpers, acceptance.json; without `.git`, `app.db`, `__pycache__`); 404; 409 when the project has no files yet | frontend |
 | 4 | `GET /projects/{id}/queue` | - | 200 `{"queued": bool, "position": int\|null}`: the project's place in the run queue; the UI polls it for the queued banner | frontend |
-| 4 | `GET /projects/{id}/live` | - | 200 list: the model's writing progress of every running task, fetched from the workers on demand (`[{taskId, type, agent, round, generatedTokens, tail}]`); the UI polls it every ~2 s for the live view | frontend |
+| 4 | `GET /projects/{id}/live` | - | 200 list: the model's writing progress of every running task, fetched from the workers on demand (`[{task_id, type, agent, round, generated_tokens, current_file, tail}]`, snake_case like every field, section 7); the UI polls it every ~2 s for the live view | frontend |
 | 4 | `POST /tasks/{id}/reassign` | - | 200 Task | frontend |
 | 5 | `GET /metrics/agents` | - | time, success rate, tokens per agent | frontend |
 
@@ -255,6 +291,15 @@ S = w_c * C + w_r * R + w_x * X + 10 * u - 15 * q
 The highest `S` wins. On a tie, the agent with `u = 1` wins, then the smaller
 `agent_id`. With no candidate the task stays `pending`. `assignment_reason`
 states `S` and its parts, so the interface can show why this agent was chosen.
+
+Key cards (from 9 December 2026): the cards every later card builds on - the
+`database` cards and the page layout card (`stage` `page`) - may go only to the
+agents with the highest capability part of `S` (`w_c * C + w_r * R + w_x * X`,
+without `u` and `q`); among those `S` decides as above. With equal models
+nothing changes. A retry of a failed task within a run (Sprint 4) goes to the
+strongest model among the other online agents, whatever its queue.
+`assignment_reason` then ends with "key card: strongest model" or "retry:
+strongest model left".
 
 Database tables:
 
@@ -294,11 +339,12 @@ record_event(event_type: str, message: str, *, project_id=None, task_id=None,
 
 # dap/shared/llm_client.py        (Eray writes; master and worker call)
 chat(messages: list[dict], *, temperature: float = 0.2,
-     max_tokens: int | None = None, json_mode: bool = False) -> LLMResponse
+     max_tokens: int | None = None, json_mode: bool = False,
+     on_chunk=None) -> LLMResponse    # on_chunk: Sprint 4 streaming progress
 health_check() -> bool
 
 # dap/master/core                 (Baran)
-decompose(requirement_text: str) -> list[TaskCreate]
+decompose(requirement_text: str, style: str = "modern") -> list[TaskCreate]
 select_agent(task: Task, agents: list[Agent]) -> tuple[Agent, str] | None
 ```
 
@@ -348,6 +394,18 @@ for it (section 8). No other type exists; a new one needs a contract change.
 Until Sprint 4 the decomposer produces only `frontend`, `backend`, `database`
 and `testing`; in Sprint 3 exactly one of each (section 12.2). The weights live as constants in `dap/master/core/selector.py`;
 tuning them is a Sprint 5 activity.
+
+### 9.2 Code reviews (Sprint 5, implemented)
+
+The orchestrator queues one `code_review` task per finished
+`database`/`backend`/`frontend` task, assigned to another agent, with the
+reviewed task's files as dependencies and no `target_files`. The reviewer
+answers plain text in `summary`: `OK: <sentence>` or `PROBLEMS:` followed by
+`- ...` lines. Problems are recorded as a `code_review` event and sent back to
+the reviewed task's agent as feedback (same retry limit as a failed check);
+a failed or unreachable review never fails the task or the project - the
+acceptance check still gates the application. Reviews make no git commits and
+the run-completed check ignores them.
 
 ### 9.1 Follow-up requests (from Sprint 4)
 
@@ -442,7 +500,7 @@ committed. The tasks then fill in their files there:
 workspace/<project_id>/
   backend/database.py   database task
   backend/main.py       backend task
-  backend/db.py         ready helpers: fetch_all, fetch_one, execute; no agent writes it
+  backend/db.py         ready helpers: fetch_all, fetch_one, execute, search_rows, insert_row, update_row; no agent writes it
   frontend/index.html   frontend task; HTML and JavaScript in one file
   frontend/lib.js       ready helpers: api, renderTable, formData, fillForm, showMessage, ...; no agent writes it
   frontend/style.css    ready; no agent writes it
@@ -595,13 +653,20 @@ is our own extension of the GetTask polling: the worker streams the model's
 answer locally and keeps the running token count and the last ~400 characters;
 the master collects them in `GET /api/v1/projects/{id}/live`.
 
-Wire rules: camelCase field names, enum names such as `TASK_STATE_COMPLETED`
+Wire rules: camelCase field names - including the `DapTaskPayload` and
+`DapTaskOutput` inside data parts (`taskId`, `targetFiles`, `promptTokens`, ...)
+and the live progress report - enum names such as `TASK_STATE_COMPLETED`
 and `ROLE_USER`, parts without a `kind` field (`{"text": ...}` or
-`{"data": ..., "mediaType": "application/json"}`). The models are in
-`dap/shared/schemas.py` (`AgentCard`, `SendMessageRequest`, `A2ATask`, ...).
+`{"data": ..., "mediaType": "application/json"}`). Parsing accepts snake_case
+too, so an older worker and a newer master (or the reverse) keep working. The
+models are in `dap/shared/schemas.py` (`AgentCard`, `SendMessageRequest`,
+`A2ATask`, ...). The `/api/v1` views stay snake_case (section 8).
 
 - The message has a text part (the task title) and a data part with a
-  `DapTaskPayload`; `contextId` is the project id.
+  `DapTaskPayload`; `contextId` is the project id. `context_digest`
+  (Sprint 5) summarizes the transitive dependency files, one line per record
+  (tables, routes, ids); the files of the direct dependencies still travel in
+  full and are named in the digest's last line.
 - A finished task has one artifact named `result` whose data part is a
   `DapTaskOutput`. A failed task has `status.message` with a text part that
   explains the error.

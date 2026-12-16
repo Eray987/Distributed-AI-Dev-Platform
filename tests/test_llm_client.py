@@ -81,7 +81,8 @@ def test_thinking_is_off_and_answers_are_limited_by_default(fake_model, monkeypa
     monkeypatch.delenv("LLM_THINK", raising=False)
     monkeypatch.delenv("LLM_MAX_TOKENS", raising=False)
     llm_client.chat(MESSAGES)
-    assert fake_model.kwargs["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
+    assert fake_model.kwargs["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False},
+                                               "reasoning_effort": "none"}
     assert fake_model.kwargs["max_tokens"] == 8192
 
 

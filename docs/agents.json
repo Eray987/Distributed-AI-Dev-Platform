@@ -49,7 +49,7 @@
     "name": "Hamza-PC",
     "owner": "Hamza",
     "role_hint": "code_review",
-    "model": "gemma-4-26b-a4b-iq2_xxs",
+    "model": "bonsai-2.5-27b",
     "provider": "llama.cpp",
     "capabilities": {"coding": 90, "reasoning": 90, "context": 90}
   }

@@ -13,6 +13,13 @@ candidate None is returned and the task stays pending.
 `q` (contract section 8) comes from the repository: the number of the agent's
 tasks with status assigned or in_progress. This module calls repository
 functions only - no SQL or database session.
+
+Key cards (okan_fix, 9 December): the cards every later card builds on - the
+database cards and the page layout (stage "page") - go to the strongest model.
+For them only the agents with the highest capability part of S (without role
+and queue) are candidates; among those S decides as usual. With equal models
+nothing changes. A retry after a failed attempt (strongest_other) also picks the
+strongest model left, so a card a small model could not finish goes to a large one.
 """
 
 from dap.master.db import repositories
@@ -35,6 +42,28 @@ WEIGHTS: dict[TaskType, tuple[float, float, float]] = {
     # A revision touches every part of the finished app: balanced weights, from Sprint 4.
     TaskType.REVISION: (0.4, 0.3, 0.3),
 }
+
+
+KEY_STAGES = {"schema", "page"}
+
+
+def is_key(task: Task) -> bool:
+    """A card the rest of the application builds on: a mistake there spreads."""
+    return task.type == TaskType.DATABASE or task.stage in KEY_STAGES
+
+
+def strength(task: Task, agent: Agent) -> float:
+    """The capability part of S: what the model can do, without role and queue."""
+    w_c, w_r, w_x = WEIGHTS[task.type]
+    caps = agent.capabilities
+    return w_c * caps.coding + w_r * caps.reasoning + w_x * caps.context
+
+
+def _strongest(task: Task, agents: list[Agent]) -> list[Agent]:
+    if not agents:
+        return []
+    top = max(round(strength(task, agent), 9) for agent in agents)
+    return [agent for agent in agents if round(strength(task, agent), 9) == top]
 
 
 def score(task: Task, agent: Agent, queued: int = 0) -> tuple[float, str]:
@@ -66,14 +95,29 @@ def _queue_counts() -> dict[str, int]:
 
 
 def select_agent(task: Task, agents: list[Agent]) -> tuple[Agent, str] | None:
+    candidates = [agent for agent in agents if agent.status != AgentStatus.OFFLINE]
+    note = ""
+    if is_key(task):
+        strongest = _strongest(task, candidates)
+        if len(strongest) < len(candidates):
+            note = "; key card: strongest model"
+        candidates = strongest
+    return _best(task, candidates, note)
+
+
+def strongest_other(task: Task, agents: list[Agent]) -> tuple[Agent, str] | None:
+    """For a retry: the strongest model among agents (the failed one left out already)."""
+    candidates = _strongest(task, [a for a in agents if a.status != AgentStatus.OFFLINE])
+    return _best(task, candidates, "; retry: strongest model left")
+
+
+def _best(task: Task, candidates: list[Agent], note: str) -> tuple[Agent, str] | None:
     queue = _queue_counts()
     best: tuple[Agent, float, str] | None = None
-    for agent in agents:
-        if agent.status == AgentStatus.OFFLINE:
-            continue
+    for agent in candidates:
         total, reason = score(task, agent, queue.get(agent.agent_id, 0))
         if best is None or _beats(agent, total, best[0], best[1], task):
-            best = (agent, total, reason)
+            best = (agent, total, reason + note)
     return (best[0], best[2]) if best else None
 
 

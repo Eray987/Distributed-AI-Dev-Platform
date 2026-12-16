@@ -11,6 +11,8 @@ venv/
 # Node
 node_modules/
 dist/
+# ...but the built web interface is committed: the master serves frontend/dist.
+!frontend/dist/
 .vite/
 
 # Environment and secrets (never commit these)
@@ -56,4 +58,6 @@ local-stack/open-webui/data/
 local-stack/
 docs/local-stack/
 docs/superpowers/
-docs/adr/
+docs/adr/*
+# the ADR template itself is shared; the personal drafts around it are not
+!docs/adr/0000-template.md

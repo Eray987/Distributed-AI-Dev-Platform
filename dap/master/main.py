@@ -18,6 +18,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from dap import __version__
 from dap.master.api import agents, health, projects
 from dap.master.config import get_settings
+from dap.master.core import preview as preview_core
 
 API_PREFIX = "/api/v1"
 
@@ -39,6 +40,14 @@ NOT_BUILT_PAGE = """<!doctype html>
 settings = get_settings()
 
 app = FastAPI(title="Distributed Agents Platform - Master", version=__version__)
+
+
+@app.on_event("startup")
+def stop_old_previews() -> None:
+    """The preview servers of an earlier master run outlive a killed master: stop
+    them once at startup, so no old application keeps RAM or a port (Hamza's
+    restart report: 'close the project, start it again, open the old projects')."""
+    preview_core.cleanup_orphans()
 
 app.add_middleware(
     CORSMiddleware,

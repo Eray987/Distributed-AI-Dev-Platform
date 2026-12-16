@@ -28,6 +28,7 @@ AGENT_JSON = {
     "current_task_id": None,
     "registered_at": "2026-10-05T18:00:00Z",
     "last_heartbeat_at": "2026-10-05T18:00:10Z",
+    "issued_token": "",
     "a2a_url": None,
 }
 
@@ -42,6 +43,11 @@ TASK_JSON = {
     "assigned_agent_id": None,
     "assignment_reason": None,
     "attempt": 0,
+    "target_files": [],
+    "acceptance": [],
+    "stage": None,
+    "failure_kind": None,
+    "lessons": [],
     "created_at": "2026-10-05T18:06:00Z",
     "updated_at": "2026-10-05T18:06:00Z",
 }

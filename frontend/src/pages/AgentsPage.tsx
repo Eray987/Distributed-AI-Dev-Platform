@@ -1,14 +1,14 @@
-import { useCallback } from "react";
+import { useCallback, useState } from "react";
 import type { ReactNode } from "react";
 import { getAgentCard, getAgents } from "../api/client";
 import type { Agent, Capabilities } from "../api/types";
 import Badge from "../components/Badge";
+import OfficeView from "../components/OfficeView";
+import type { Reach } from "../components/OfficeView";
 import { Bar, Card, Stat, fg } from "../components/ui";
 import { useNow } from "../hooks/useNow";
 import { usePolling } from "../hooks/usePolling";
 import { ago, shortId, stamp } from "../lib/format";
-
-type Reach = Record<string, { ok: boolean; text: string }>;
 
 // Asks the master to fetch each online worker's A2A agent card (every 10 s).
 // "reachable" means the master can send tasks to that worker.
@@ -110,8 +110,11 @@ export default function AgentsPage() {
   const now = useNow();
   const { data: agents, error, loading } = usePolling(getAgents);
   const reach = useReachability(agents);
+  const [view, setView] = useState<"cards" | "office">("cards");
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const list = agents ?? [];
   const online = list.filter((a) => a.status !== "offline").length;
+  const selected = list.find((a) => a.agent_id === selectedId) ?? null;
 
   return (
     <>
@@ -131,21 +134,63 @@ export default function AgentsPage() {
         <Stat label="Offline" value={list.filter((a) => a.status === "offline").length} hint="no heartbeat" tone={list.length - online ? "bad" : undefined} />
       </div>
 
-      <Card title="All agents">
+      <Card
+        title="All agents"
+        right={
+          <div className="flex rounded-lg border border-line p-0.5" role="group" aria-label="How to show the agents">
+            {(["cards", "office"] as const).map((option) => (
+              <button
+                key={option}
+                type="button"
+                onClick={() => setView(option)}
+                aria-pressed={view === option}
+                className={`rounded-md px-3 py-1 text-sm font-medium capitalize transition-colors ${
+                  view === option ? "bg-accent text-on-accent" : "text-muted hover:text-ink"
+                }`}
+              >
+                {option}
+              </button>
+            ))}
+          </div>
+        }
+      >
         {loading && <p className="text-sm text-muted">Loading...</p>}
         {error && (
           <p role="alert" className="text-sm text-bad">
             Could not load the agents: {error}
           </p>
         )}
-        {agents && agents.length === 0 && (
+        {view === "cards" && agents && agents.length === 0 && (
           <p className="text-sm text-muted">No agent has registered yet. On a worker PC run: python -m dap.worker.main</p>
         )}
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-          {list.map((agent) => (
-            <AgentCard key={agent.agent_id} agent={agent} reach={reach} now={now} />
-          ))}
-        </div>
+        {view === "cards" ? (
+          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+            {list.map((agent) => (
+              <AgentCard key={agent.agent_id} agent={agent} reach={reach} now={now} />
+            ))}
+          </div>
+        ) : (
+          <div className="grid items-start gap-4 xl:grid-cols-3">
+            <div className="xl:col-span-2">
+              <OfficeView
+                agents={list}
+                reach={reach}
+                now={now}
+                selectedId={selectedId}
+                onSelect={(id) => setSelectedId((current) => (current === id ? null : id))}
+              />
+            </div>
+            <div className="space-y-3">
+              {selected ? (
+                <AgentCard agent={selected} reach={reach} now={now} />
+              ) : (
+                <p className="rounded-xl border border-dashed border-line p-4 text-sm text-muted">
+                  Click a worker in the office to open its card here: skills, model, A2A address and reachability.
+                </p>
+              )}
+            </div>
+          </div>
+        )}
       </Card>
     </>
   );

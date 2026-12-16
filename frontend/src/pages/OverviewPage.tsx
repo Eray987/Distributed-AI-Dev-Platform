@@ -1,8 +1,8 @@
 import { useCallback, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { createProject, getAgents, getProjects } from "../api/client";
-import type { Agent, Project } from "../api/types";
+import { createProject, getAgents, getFeatures, getProjects } from "../api/client";
+import type { Agent, FeaturePack, Project } from "../api/types";
 import Badge from "../components/Badge";
 import OpenAppButton from "../components/OpenAppButton";
 import { ActivityList, Card, Stat } from "../components/ui";
@@ -18,7 +18,7 @@ const MAX_LENGTH = 12000;
 
 const STEPS = [
   ["Write the requirement", "Describe the application you need, in plain words."],
-  ["The master plans", "It splits the work into four tasks and picks an agent for each."],
+  ["The master plans", "It writes a brief of the requirement and splits the work into small cards; then it picks an agent for each."],
   ["Agents build, the master checks", "Each agent writes its part; the master then tests the finished app."],
 ];
 
@@ -55,7 +55,13 @@ export default function OverviewPage() {
   const now = useNow();
   const load = useCallback(async () => {
     const [agents, projects] = await Promise.all([getAgents(), getProjects()]);
-    return { agents, projects };
+    let featurePacks: FeaturePack[] = [];
+    try {
+      featurePacks = await getFeatures();
+    } catch {
+      // an older master without the features endpoint: show no packs
+    }
+    return { agents, projects, featurePacks };
   }, []);
   const { data, error, loading } = usePolling(load);
 
@@ -71,11 +77,18 @@ export default function OverviewPage() {
   const [name, setName] = useState("");
   const [text, setText] = useState("");
   const [style, setStyle] = useState("modern");
+  const [features, setFeatures] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const length = text.trim().length;
   const canSubmit =
     name.trim().length > 0 && length >= MIN_LENGTH && length <= MAX_LENGTH && !submitting;
+  const featurePacks = data?.featurePacks ?? [];
+  // A pack whose requirement is not chosen any more is dropped.
+  const activeFeatures = features.filter((id) => {
+    const pack = featurePacks.find((item) => item.id === id);
+    return !pack || pack.requires.every((need) => features.includes(need));
+  });
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -83,7 +96,9 @@ export default function OverviewPage() {
     setSubmitting(true);
     setFormError(null);
     try {
-      const project = await createProject({ name: name.trim(), requirement_text: text.trim(), style });
+      const project = await createProject({
+        name: name.trim(), requirement_text: text.trim(), style, features: activeFeatures,
+      });
       navigate(`/projects/${project.id}`);
     } catch (e) {
       setFormError(e instanceof Error ? e.message : String(e));
@@ -162,6 +177,30 @@ export default function OverviewPage() {
                 <option value="mono">Mono — strict black and white, terminal feel</option>
               </select>
             </div>
+            {featurePacks.length > 0 && (
+              <div>
+                <span className="mb-1 block text-sm font-medium text-ink">Extra features (templates)</span>
+                <div className="grid gap-1.5">
+                  {featurePacks.map((pack) => {
+                    const blocked = pack.requires.some((need) => !features.includes(need));
+                    return (
+                      <label key={pack.id} title={pack.description}
+                        className={`flex items-start gap-2 rounded-md border border-line p-2 text-sm ${blocked ? "opacity-50" : ""}`}>
+                        <input type="checkbox" className="mt-0.5" checked={features.includes(pack.id)}
+                          disabled={blocked}
+                          onChange={(e) => setFeatures(e.target.checked
+                            ? [...features, pack.id]
+                            : features.filter((id) => id !== pack.id))} />
+                        <span>
+                          <span className="font-medium text-ink">{pack.title}</span>
+                          <span className="block text-xs text-muted">{pack.description}</span>
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
             <div className="flex flex-wrap items-center justify-between gap-3">
               <span className="text-xs text-muted" role={formError ? "alert" : undefined}>
                 {formError ? (

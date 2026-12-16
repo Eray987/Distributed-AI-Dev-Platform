@@ -28,6 +28,15 @@ class ContractModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class A2AModel(BaseModel):
+    """camelCase on the wire, unknown fields ignored. Serialize with to_wire()."""
+
+    model_config = ConfigDict(extra="ignore", alias_generator=to_camel, populate_by_name=True)
+
+    def to_wire(self) -> dict:
+        return self.model_dump(mode="json", by_alias=True, exclude_none=True)
+
+
 # ----------------------------------------------------------------- agents
 
 
@@ -58,6 +67,9 @@ class Agent(AgentRegister):
     current_task_id: str | None = None
     registered_at: AwareDatetime
     last_heartbeat_at: AwareDatetime | None = None
+    # Sprint 5: the token the master issued for THIS agent (empty for everyone else;
+    # only POST /agents/register answers with it filled in).
+    issued_token: str = ""
 
 
 class Heartbeat(ContractModel):
@@ -82,8 +94,11 @@ class ProjectCreate(ContractModel):
         min_length=MIN_REQUIREMENT_LENGTH, max_length=MAX_REQUIREMENT_LENGTH
     )
     # One of the visual styles of templates/webapp/frontend/style.css; the frontend
-    # task builds the page in it (default modern).
-    style: str = Field(default="modern", pattern="modern|midnight|warm|forest|mono")
+    # task builds the page in it (default modern). Anchored: only these five values
+    # (a bare "modern|midnight|..." would also accept "xxmono" or "modern-midnight").
+    style: str = Field(default="modern", pattern="^(modern|midnight|warm|forest|mono)$")
+    # Optional feature packs (templates/features/), for example "auth" or "csv_export".
+    features: list[str] = Field(default_factory=list)
 
 
 class Project(ContractModel):
@@ -92,6 +107,9 @@ class Project(ContractModel):
     requirement_text: str
     status: ProjectStatus
     style: str = "modern"
+    features: list[str] = Field(default_factory=list)
+    # The brief of the reflection round (goal, records, rules, actions, assumptions).
+    reflection: dict[str, Any] | None = None
     created_at: AwareDatetime
     updated_at: AwareDatetime
 
@@ -117,6 +135,12 @@ class TaskCreate(ContractModel):
     description: str
     type: TaskType
     depends_on: list[str] = Field(default_factory=list)
+    # The files this card writes and the commands that prove it (shown in the UI,
+    # run by the master's gate).
+    target_files: list[str] = Field(default_factory=list)
+    acceptance: list[str] = Field(default_factory=list)
+    # A finer step of one file ("schema": only the tables, not the functions yet).
+    stage: str | None = None
 
 
 class Task(ContractModel):
@@ -130,6 +154,12 @@ class Task(ContractModel):
     assigned_agent_id: str | None = None
     assignment_reason: str | None = None
     attempt: int = 0
+    # File-scoped cards: what this task writes, how it is accepted, why it failed.
+    target_files: list[str] = Field(default_factory=list)
+    acceptance: list[str] = Field(default_factory=list)
+    stage: str | None = None
+    failure_kind: str | None = None
+    lessons: list[str] = Field(default_factory=list)
     created_at: AwareDatetime
     updated_at: AwareDatetime
 
@@ -153,6 +183,10 @@ class TaskResult(ContractModel):
     error: str | None = None
     duration_ms: int
     tokens_used: int
+    # Why the master refused it (worker, output, gate, dependency, cancelled) and
+    # the deterministic gate report that ran before the commit.
+    failure_kind: str | None = None
+    gate: dict[str, Any] | None = None
 
 
 # ------------------------------------------------------------------ other
@@ -175,8 +209,15 @@ class HealthResponse(ContractModel):
 # --------------------------------------------- task payloads inside A2A messages
 
 
-class DapTaskPayload(ContractModel):
-    """What the master sends a worker: the data part of the A2A message."""
+class DapTaskPayload(A2AModel):
+    """What the master sends a worker: the data part of the A2A message.
+
+    A2A wire models are camelCase on the wire (contract section 13), so serialize
+    with to_wire(); parsing accepts camelCase and (for older workers) snake_case.
+    Unknown fields are refused, as the /api models are.
+    """
+
+    model_config = ConfigDict(extra="forbid", alias_generator=to_camel, populate_by_name=True)
 
     task_id: str
     project_id: str
@@ -185,12 +226,27 @@ class DapTaskPayload(ContractModel):
     description: str
     requirement_text: str
     target_files: list[str]
+    # A finer step of one file ("schema": only the tables, not the functions yet).
+    stage: str | None = None
     # Files of the tasks this one depends on, already completed.
     dependency_files: list[GeneratedFile] = Field(default_factory=list)
+    # The compact map of the project (symbols and routes), for the context.
+    repo_map: str = ""
+    # The errors of the earlier attempts of this card, so the model does not repeat them.
+    previous_errors: list[str] = Field(default_factory=list)
+    # Sprint 5: a one-line-per-record summary of the names the earlier tasks fixed
+    # (tables, columns, routes, ids). The prompt shows it instead of every transitive
+    # dependency file; the files named in its last line still travel in full.
+    context_digest: str = ""
 
 
-class DapTaskOutput(ContractModel):
-    """What a worker returns: the data part of the A2A artifact named "result"."""
+class DapTaskOutput(A2AModel):
+    """What a worker returns: the data part of the A2A artifact named "result".
+
+    camelCase on the wire like every A2A model (serialize with to_wire()).
+    """
+
+    model_config = ConfigDict(extra="forbid", alias_generator=to_camel, populate_by_name=True)
 
     summary: str
     files: list[GeneratedFile] = Field(default_factory=list)
@@ -199,17 +255,13 @@ class DapTaskOutput(ContractModel):
     duration_ms: int = 0
 
 
+# Sprint 5, the context digest: DapTaskPayload.context_digest ends with a marker line
+# naming the dependency files that still travel in full (their exact code matters,
+# contract section 12.2); the worker's prompt shows the rest as the digest only.
+DIGEST_FULL_PREFIX = "Full files also attached: "
+
+
 # ------------------------------------- A2A wire models (protocol v1.0, HTTP+JSON)
-
-
-class A2AModel(BaseModel):
-    """camelCase on the wire, unknown fields ignored. Serialize with to_wire()."""
-
-    model_config = ConfigDict(extra="ignore", alias_generator=to_camel, populate_by_name=True)
-
-    def to_wire(self) -> dict:
-        return self.model_dump(mode="json", by_alias=True, exclude_none=True)
-
 
 class AgentInterface(A2AModel):
     url: str

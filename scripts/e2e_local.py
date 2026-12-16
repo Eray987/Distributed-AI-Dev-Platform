@@ -122,13 +122,15 @@ def main() -> int:
         if project.status_code != 201:
             raise StepFailed(f"create project: {project.status_code} {project.text}")
         pid = project.json()["id"]
-        tasks = httpx.post(f"{api}/projects/{pid}/decompose", timeout=60).json()
-        if [t["type"] for t in tasks] != ["database", "backend", "frontend", "testing"]:
+        tasks = httpx.post(f"{api}/projects/{pid}/decompose", timeout=120).json()
+        expected = ["database", "database", "backend", "backend", "frontend", "frontend",
+                    "testing"]
+        if [t["type"] for t in tasks] != expected:
             raise StepFailed(f"decompose: unexpected tasks {[t['type'] for t in tasks]}")
         assigned = httpx.post(f"{api}/projects/{pid}/assign").json()
         if not all(t["assigned_agent_id"] for t in assigned):
             raise StepFailed("assign: a task has no agent")
-        print(f"ok  project {pid}: 4 tasks decomposed and assigned")
+        print(f"ok  project {pid}: {len(tasks)} cards decomposed and assigned")
 
         run = httpx.post(f"{api}/projects/{pid}/run")
         if run.status_code != 202:
