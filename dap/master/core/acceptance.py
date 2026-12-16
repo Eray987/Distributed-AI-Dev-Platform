@@ -50,7 +50,7 @@ _RECORDS = re.compile(r"Records: (.+?)\. This task covers all of them\.")
 
 # Runs in the copied application folder; argv[1] is the JSON list of expected records.
 _SCRIPT = r'''
-import datetime, json, random, re, subprocess, sys, tempfile
+import datetime, json, random, re, shutil, subprocess, sys, tempfile
 from urllib.parse import quote
 from pathlib import Path
 sys.path.insert(0, ".")
@@ -127,6 +127,44 @@ def rows_of(body):
     return body
 
 
+def page_problems(html, lib):
+    """The page loads: its scripts do not shadow lib.js, and the sidebar links every section."""
+    problems = []
+    inline = "\n".join(re.findall(r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", html, re.S | re.I))
+    for helper in sorted(set(re.findall(r"^function\s+(\w+)\s*\(", lib, re.MULTILINE))):
+        if re.search(rf"\bfunction\s+{re.escape(helper)}\s*\(", inline):
+            problems.append(f"the page defines {helper} again: lib.js already provides it")
+    nav = re.search(r'<nav[^>]*\bid\s*=\s*["\']nav["\'][^>]*>(.*?)</nav>', html, re.S | re.I)
+    links = nav.group(1) if nav else ""
+    for section in re.findall(r'<section[^>]*\bid\s*=\s*["\'](section-[\w-]+)["\']', html, re.I):
+        if f"#{section}" not in links:
+            problems.append(f'<nav id="nav"> has no link to #{section}: the section stays hidden')
+    if re.search(r'class\s*=\s*["\'][^"\']*\bstats\b', html) and "#dashboard" not in links:
+        problems.append('<nav id="nav"> has no link to #dashboard: the stats stay hidden')
+    return problems
+
+
+def script_syntax_problems(html):
+    """A JavaScript syntax error stops the whole page: parse each inline script when node is here."""
+    node = shutil.which("node")
+    scripts = re.findall(r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", html, re.S | re.I)
+    if node is None or not scripts:
+        return []
+    problems = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for number, script in enumerate(scripts, 1):
+            if not script.strip():
+                continue
+            path = Path(tmp) / f"page-{number}.js"
+            path.write_text(script, "utf-8")
+            done = subprocess.run([node, "--check", str(path)], capture_output=True, text=True)
+            if done.returncode:
+                error = next((line.strip() for line in done.stderr.splitlines()
+                              if "Error" in line), "syntax error")
+                problems.append(f"inline script {number} has a JavaScript syntax error: {error}")
+    return problems
+
+
 def skip(record, steps):
     for step in steps:
         add(record, step, "skipped", "an earlier step did not pass")
@@ -136,6 +174,16 @@ try:
     page = client.get("/")
     ok = page.status_code == 200 and "<html" in page.text.lower()
     add(None, "page", "pass" if ok else "fail", f"GET / -> {page.status_code}")
+    if ok:
+        try:
+            lib = client.get("/lib.js").text
+        except Exception:
+            lib = ""
+        problems = page_problems(page.text, lib) + script_syntax_problems(page.text)
+        for problem in problems:
+            add(None, "page", "fail", problem)
+        if not problems:
+            add(None, "page", "pass", "the scripts parse, use lib.js and the nav links every section")
 except Exception as exc:
     page = None
     add(None, "page", "fail", f"GET / -> {type(exc).__name__}: {exc}")

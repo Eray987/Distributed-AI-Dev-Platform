@@ -2,6 +2,8 @@
 
 import shutil
 
+import pytest
+
 from dap.master.core import acceptance, integrator
 from dap.worker.executor import MOCK_FILES
 
@@ -158,3 +160,23 @@ def test_an_answer_that_is_not_json_fails_one_check_and_the_rest_still_run(tmp_p
     assert report["started"] is True  # not "does not start": the check must not crash
     assert results_by_step(report, "notes")["list"] == "fail"
     assert results_by_step(report, "items")["delete"] == "pass"
+
+
+def test_a_page_that_shadows_lib_or_hides_a_section_fails(tmp_path):
+    html = MOCK_FILES["frontend/index.html"].replace(
+        "</body>",
+        '<section id="section-extra"></section>'
+        '<script>function showMessage(message) { showMessage(message); }</script></body>')
+    report = acceptance.run(make_app(tmp_path, **{"frontend/index.html": html}), ["items"])
+    page = [c["detail"] for c in report["checks"] if c["record"] is None and c["step"] == "page"]
+    assert "the page defines showMessage again: lib.js already provides it" in page
+    assert '<nav id="nav"> has no link to #section-extra: the section stays hidden' in page
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_a_page_with_a_javascript_syntax_error_fails(tmp_path):
+    html = MOCK_FILES["frontend/index.html"].replace(
+        "</body>", "<script>function broken() { await load(); }</script></body>")
+    report = acceptance.run(make_app(tmp_path, **{"frontend/index.html": html}), ["items"])
+    page = [c["detail"] for c in report["checks"] if c["record"] is None and c["step"] == "page"]
+    assert any("JavaScript syntax error" in detail for detail in page), page

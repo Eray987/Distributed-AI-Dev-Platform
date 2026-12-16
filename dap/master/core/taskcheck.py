@@ -16,7 +16,9 @@ What is checked, per task type:
   (list_, get_, add_, update_, delete_) in backend/database.py;
 - backend: the routes of section 12.3 for every record and GET /api/stats in
   backend/main.py;
-- frontend: the element ids of section 12.3 for every record in frontend/index.html;
+- frontend: the element ids of section 12.3 for every record in frontend/index.html,
+  no shadowing of a function lib.js already provides, a nav link for every section,
+  and no JavaScript syntax error in its inline scripts (checked with node when installed);
 - testing: at least one test, and a call to the API route of every record.
 
 The application is not started here (acceptance.py does that after the last task),
@@ -27,6 +29,10 @@ without records.
 
 import ast
 import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
 
 from dap.master.core import integrator
 from dap.shared.enums import TaskType
@@ -103,6 +109,58 @@ def _backend(source: str, records: list[str]) -> list[str]:
     return problems
 
 
+def _inline_scripts(page: str) -> str:
+    """The page's own script bodies; a <script src=...> is a loaded file, not inline."""
+    return "\n".join(re.findall(r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", page, re.S | re.I))
+
+
+def _lib_helpers() -> set[str]:
+    """The functions frontend/lib.js already gives to the page (it is copied next to it)."""
+    try:
+        source = (integrator.TEMPLATE_DIR / "frontend" / "lib.js").read_text("utf-8")
+    except OSError:
+        return set()
+    return set(re.findall(r"^function\s+(\w+)\s*\(", source, re.MULTILINE))
+
+
+def _nav_problems(page: str) -> list[str]:
+    """lib.js shows one section at a time: a section without a nav link stays hidden."""
+    problems = []
+    nav = re.search(r'<nav[^>]*\bid\s*=\s*["\']nav["\'][^>]*>(.*?)</nav>', page, re.S | re.I)
+    links = nav.group(1) if nav else ""
+    for section in re.findall(r'<section[^>]*\bid\s*=\s*["\'](section-[\w-]+)["\']', page, re.I):
+        if f"#{section}" not in links:
+            problems.append(f'frontend/index.html: <nav id="nav"> has no link to #{section}; '
+                            "lib.js hides every section without one")
+    if re.search(r'class\s*=\s*["\'][^"\']*\bstats\b', page) and "#dashboard" not in links:
+        problems.append('frontend/index.html: <nav id="nav"> has no link to #dashboard; '
+                        "lib.js hides the stats without one")
+    return problems
+
+
+def _script_syntax_problems(page: str) -> list[str]:
+    """A JavaScript syntax error stops the whole page: parse each inline script when node is here."""
+    node = shutil.which("node")
+    scripts = re.findall(r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", page, re.S | re.I)
+    if node is None or not scripts:
+        return []
+    problems = []
+    with tempfile.TemporaryDirectory() as tmp:
+        for number, script in enumerate(scripts, 1):
+            if not script.strip():
+                continue
+            path = Path(tmp) / f"page-{number}.js"
+            path.write_text(script, "utf-8")
+            done = subprocess.run([node, "--check", str(path)],
+                                  capture_output=True, text=True, timeout=30)
+            if done.returncode:
+                error = next((line.strip() for line in done.stderr.splitlines()
+                              if "Error" in line), "syntax error")
+                problems.append(f"frontend/index.html: inline script {number} has a "
+                                f"JavaScript syntax error: {error}")
+    return problems
+
+
 def _frontend(page: str, records: list[str]) -> list[str]:
     problems = []
     for table in records:
@@ -110,6 +168,13 @@ def _frontend(page: str, records: list[str]) -> list[str]:
             element = f"{prefix}-{table}"
             if not _has_element(page, element):
                 problems.append(f'frontend/index.html has no element with id="{element}"')
+    inline = _inline_scripts(page)
+    for helper in sorted(_lib_helpers()):
+        if re.search(rf"\bfunction\s+{re.escape(helper)}\s*\(", inline):
+            problems.append(f"frontend/index.html defines {helper} again: lib.js already "
+                            "provides it - call it, do not shadow it")
+    problems += _nav_problems(page)
+    problems += _script_syntax_problems(page)
     return problems
 
 

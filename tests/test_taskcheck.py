@@ -1,5 +1,9 @@
 """The per-task check of a finished task's files (dap/master/core/taskcheck.py)."""
 
+import shutil
+
+import pytest
+
 from dap.master.core import taskcheck
 from dap.shared.enums import TaskType
 from dap.shared.schemas import GeneratedFile
@@ -30,7 +34,8 @@ def delete_book(book_id): ...
 def stats(): ...
 '''
 
-FRONTEND = '''<section id="section-books"><input id="search-books">
+FRONTEND = '''<nav id="nav"><a href="#section-books">Books</a></nav>
+<section id="section-books"><input id="search-books">
 <form id="form-books"></form><ul id="list-books"></ul><div id="stat-books"></div></section>'''
 
 TESTING = '''
@@ -101,6 +106,36 @@ def test_frontend_ids_are_checked_per_record():
     text = FRONTEND.replace('id="list-books"', 'id="items"')
     problems = taskcheck.check_task(TaskType.FRONTEND, files(frontend__index_html=text), ["books"])
     assert problems == ['frontend/index.html has no element with id="list-books"']
+
+
+def test_frontend_must_not_shadow_a_lib_helper():
+    text = FRONTEND + """
+<script>
+  function showMessage(message) { showMessage(message); }
+</script>"""
+    problems = taskcheck.check_task(TaskType.FRONTEND, files(frontend__index_html=text), ["books"])
+    assert problems == ["frontend/index.html defines showMessage again: lib.js already "
+                        "provides it - call it, do not shadow it"]
+
+
+def test_frontend_nav_must_link_every_section_and_the_stats():
+    text = FRONTEND.replace('<nav id="nav"><a href="#section-books">Books</a></nav>',
+                            '<nav id="nav"></nav>').replace(
+        '<section id="section-books">', '<div class="stats"></div><section id="section-books">')
+    problems = taskcheck.check_task(TaskType.FRONTEND, files(frontend__index_html=text), ["books"])
+    assert problems == [
+        'frontend/index.html: <nav id="nav"> has no link to #section-books; '
+        "lib.js hides every section without one",
+        'frontend/index.html: <nav id="nav"> has no link to #dashboard; '
+        "lib.js hides the stats without one",
+    ]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_frontend_inline_script_must_parse():
+    text = FRONTEND + "\n<script>\nfunction init() { await load(); }\n</script>"
+    problems = taskcheck.check_task(TaskType.FRONTEND, files(frontend__index_html=text), ["books"])
+    assert any("JavaScript syntax error" in problem for problem in problems)
 
 
 def test_testing_must_call_every_route_of_every_record():
