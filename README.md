@@ -1,5 +1,18 @@
 # Distributed AI Software Development Platform
 
+> **Team project** — CM6453 Software Processes, Fall 2026. Built by a team of seven
+> using Scrum over five sprints. Original repository:
+> [Hamzamn19/Distributed-AI-Dev-Platform](https://github.com/Hamzamn19/Distributed-AI-Dev-Platform)
+>
+> **Team:** Hamza (Scrum Master, sprint docs) · Baran (master agent) · Can (database) ·
+> Eray (worker agent) · Fatma (web interface) · Abdurrahman (tests, CI) · Okan (docs, contract)
+>
+> **My part (Eray):** the worker program that runs on each agent PC — the LLM client
+> (`chat()` with a mock mode so the whole system can be tested without Ollama), the
+> first worker loop that registers with the master and picks up tasks, and
+> `scripts/measure_model.py`, which measures a local model's skills and speed
+> (qwen2.5-coder:7b) to feed the master's agent-selection scores. Plus the tests for these.
+
 CM6453 Software Processes term project. A user enters a software requirement in a
 web interface. A **master** agent splits it into tasks, scores the available agents
 by their measured capabilities and assigns each task to the best one. **Worker**
